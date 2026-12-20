@@ -107,6 +107,10 @@ class Fulfilment
         // Vor der Statusfrage, und mit Absicht: eine zurueckgebuchte Zahlung
         // steht beim Anbieter weiter auf `paid`. Wer erst unten einsteigt,
         // erfuellt sie noch einmal und merkt von der Rueckbuchung nichts.
+        foreach ($remote->failedRefunds ?? [] as $failure) {
+            app(Refunds::class)->releaseFailed($payment, $failure);
+        }
+
         $this->noteChargeback($payment, $remote);
 
         // Und danach nicht mehr erfuellen.
@@ -646,6 +650,7 @@ class Fulfilment
         // arriving twice within milliseconds looks like.
         $claimed = Payment::query()
             ->whereKey($payment->getKey())
+            ->where(fn ($q) => $q->where('amount_cent', 0)->orWhereColumn('refunded_cent', '<', 'amount_cent'))
             ->whereNull('fulfilled_at')
             ->update([
                 'status' => Payment::STATUS_PAID,
@@ -655,6 +660,17 @@ class Fulfilment
             ]);
 
         $payment = $payment->fresh() ?? $payment;
+
+        // A Stripe refund may have arrived first. Keep the payment history
+        // without granting access or triggering the invoice listeners.
+        if ($claimed === 0 && ! $payment->fulfilled_at && $payment->amount_cent > 0
+            && $payment->refunded_cent >= $payment->amount_cent) {
+            Payment::query()->whereKey($payment->id)->whereNull('fulfilled_at')
+                ->whereColumn('refunded_cent', '>=', 'amount_cent')
+                ->update(['status' => Payment::STATUS_PAID, 'paid_at' => $payment->paid_at ?? now()]);
+
+            return $payment->fresh() ?? $payment;
+        }
 
         if ($claimed === 0) {
             // Someone else already has it. Not an error — the ordinary result

@@ -139,6 +139,8 @@ final readonly class RemotePayment
          * @var list<array{id: string, amount: int, token?: string}>
          */
         public array $refunds = [],
+        /** @var list<array{id:string,amount:int,token?:string}> */
+        public array $failedRefunds = [],
     ) {}
 
     public function isPaid(): bool

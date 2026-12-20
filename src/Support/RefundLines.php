@@ -21,7 +21,7 @@ class RefundLines
         }
 
         $bookings = DB::table('payment_refunds')->where('payment_id', $payment->id)
-            ->whereNotNull('lines')->pluck('lines');
+            ->whereNull('reversed_at')->whereNotNull('lines')->pluck('lines');
         $allocated = 0;
         foreach ($bookings as $json) {
             foreach (json_decode($json, true, flags: JSON_THROW_ON_ERROR) as $line) {

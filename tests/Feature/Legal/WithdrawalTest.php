@@ -89,6 +89,16 @@ class WithdrawalTest extends TestCase
     }
 
     #[Test]
+    public function missing_legacy_product_keeps_period_unknown(): void
+    {
+        $this->payment(['provider_id' => 'tr_abc', 'product' => 'deleted-shirt', 'paid_at' => now()->subMonth(), 'consent_at' => now()->subMonth()]);
+        $service = app(Withdrawals::class);
+        $row = $service->confirm($service->declare($this->input(), null));
+        $this->assertNull($service->withinPeriod($row));
+        $this->assertFalse($row->right_expired_hint);
+    }
+
+    #[Test]
     public function legacy_goods_without_a_receipt_are_not_late(): void
     {
         config(['statamic-payments.products.noten-paket.digital' => false]);
@@ -175,7 +185,7 @@ class WithdrawalTest extends TestCase
         $this->payment(['provider_id' => 'tr_abc', 'paid_at' => now()->subMonth()]);
         $service = app(Withdrawals::class);
         $row = $service->confirm($service->declare($this->input(), null));
-        $this->assertFalse($service->withinPeriod($row));
+        $this->assertNull($service->withinPeriod($row));
         $this->app->instance(GoodsReceipt::class, new class implements GoodsReceipt
         {
             public function receivedAt(Payment $payment): \DateTimeInterface
@@ -380,6 +390,7 @@ class WithdrawalTest extends TestCase
     #[Test]
     public function a_declaration_after_the_configured_period_is_flagged_to_the_merchant_only(): void
     {
+        config(['statamic-payments.products.noten-paket.digital' => true]);
         $this->payment(['provider_id' => 'tr_alt', 'paid_at' => now()->subDays(40)]);
 
         $this->post(route('statamic-payments.withdrawal.declare'), $this->input(['order_reference' => 'tr_alt']));

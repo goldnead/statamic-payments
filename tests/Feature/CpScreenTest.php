@@ -4,8 +4,11 @@ namespace Goldnead\StatamicPayments\Tests\Feature;
 
 use Goldnead\StatamicPayments\Contracts\PaymentGateway;
 use Goldnead\StatamicPayments\Events\PaymentRefunded;
+use Goldnead\StatamicPayments\Events\RefundReversed;
 use Goldnead\StatamicPayments\Gateways\MollieGateway;
 use Goldnead\StatamicPayments\Models\Payment;
+use Goldnead\StatamicPayments\Support\RefundLines;
+use Goldnead\StatamicPayments\Support\RefundRequests;
 use Goldnead\StatamicPayments\Support\Refunds;
 use Goldnead\StatamicPayments\Tests\TestCase;
 use Illuminate\Support\Facades\DB;
@@ -107,6 +110,113 @@ class CpScreenTest extends TestCase
         return $this->payment(['brand_id' => 7] + $attributes);
     }
 
+    private function emptyRefunds(): MockResponse
+    {
+        return MockResponse::ok(['count' => 0, '_embedded' => ['refunds' => []],
+            '_links' => ['self' => ['href' => 'x', 'type' => 'application/hal+json'], 'next' => null, 'previous' => null]]);
+    }
+
+    #[Test]
+    public function single_brand_refund_needs_no_context(): void
+    {
+        config(['statamic-payments.stripe.key' => 'test']);
+        Http::fake(['*/v1/refunds?*' => Http::response(['data' => []]),
+            '*/v1/refunds' => Http::response(['id' => 're_single', 'status' => 'succeeded'])]);
+        Event::fake([PaymentRefunded::class]);
+        $payment = $this->payment(['provider' => 'stripe', 'provider_id' => 'pi_single', 'brand_id' => 0]);
+        $this->assertTrue(app(RefundRequests::class)->ownsPayment(new Payment(['brand_id' => null])));
+        $item = $payment->items()->create(['product' => 'cd', 'name' => 'CD', 'amount_cent' => 300]);
+        $url = "/cp/utilities/payments/$payment->id/refund";
+        $token = $this->actingAs($this->user())->postJson($url, ['lines' => [['payment_item_id' => $item->id, 'quantity' => 1]]])->assertOk()->json('token');
+        $this->postJson($url, ['token' => $token, 'confirmed' => true])->assertNoContent();
+        $this->assertSame(300, $payment->fresh()->refunded_cent);
+    }
+
+    #[Test]
+    public function unmirrored_dashboard_refund_blocks_the_post(): void
+    {
+        config(['statamic-payments.stripe.key' => 'test']);
+        Http::fake(['*/v1/refunds?*' => Http::response(['data' => [['id' => 're_external', 'amount' => 300, 'status' => 'succeeded']]])]);
+        $payment = $this->brandedPayment(['provider' => 'stripe', 'provider_id' => 'pi_external']);
+        $item = $payment->items()->create(['product' => 'cd', 'name' => 'CD', 'amount_cent' => 300]);
+        $url = "/cp/utilities/payments/$payment->id/refund";
+        $token = $this->actingAs($this->user())->postJson($url, ['lines' => [['payment_item_id' => $item->id, 'quantity' => 1]]])->assertOk()->json('token');
+        $this->postJson($url, ['token' => $token, 'confirmed' => true])->assertConflict();
+        Http::assertSent(fn ($request) => $request['payment_intent'] === 'pi_external');
+        Http::assertNotSent(fn ($request) => $request->method() === 'POST');
+        $this->assertDatabaseCount('payment_refund_requests', 0);
+    }
+
+    #[Test]
+    public function only_an_orphan_without_reference_expires(): void
+    {
+        config(['statamic-payments.stripe.key' => 'test']);
+        Http::fake(['*/v1/refunds?*' => Http::response(['data' => []]),
+            '*/v1/refunds' => Http::response(['id' => 're_retry', 'status' => 'pending'])]);
+        $payment = $this->brandedPayment(['provider' => 'stripe', 'provider_id' => 'pi_retry']);
+        $item = $payment->items()->create(['product' => 'cd', 'name' => 'CD', 'amount_cent' => 300]);
+        $url = "/cp/utilities/payments/$payment->id/refund";
+        $data = ['lines' => [['payment_item_id' => $item->id, 'quantity' => 1]]];
+        DB::table('payment_refund_requests')->insert(['payment_id' => $payment->id, 'token' => (string) Str::uuid(), 'created_at' => now(), 'amount_cent' => 300, 'lines' => '[]']);
+        $this->actingAs($this->user())->postJson($url, $data)->assertConflict();
+        $this->travel(16)->minutes();
+        $token = $this->postJson($url, $data)->assertOk()->json('token');
+        $this->postJson($url, ['token' => $token, 'confirmed' => true])->assertNoContent();
+        $this->travel(16)->minutes();
+        $this->postJson($url, $data)->assertConflict();
+        $this->assertDatabaseHas('payment_refund_requests', ['reference' => 're_retry']);
+    }
+
+    #[Test]
+    public function mollie_failures_with_zero_refunded_release_and_reverse(): void
+    {
+        if (! class_exists(MockMollieClient::class)) {
+            $this->markTestSkipped('Mollie v2 lacks the mock client');
+        }
+        $amount = ['value' => '3.00', 'currency' => 'EUR'];
+        $client = new MockMollieClient([
+            GetPaymentRequest::class => MockResponse::ok([
+                'resource' => 'payment', 'id' => 'tr_example', 'mode' => 'test', 'status' => 'paid',
+                'amount' => ['value' => '19.00', 'currency' => 'EUR'],
+                'amountRefunded' => ['value' => '0.00', 'currency' => 'EUR'],
+                '_links' => ['self' => ['href' => 'https://api.mollie.com/v2/payments/tr_example', 'type' => 'application/hal+json']],
+            ]),
+            GetPaginatedPaymentRefundsRequest::class => MockResponse::ok(['count' => 2, '_embedded' => ['refunds' => [
+                ['resource' => 'refund', 'id' => 're_old', 'paymentId' => 'tr_example', 'status' => 'failed', 'amount' => $amount],
+                ['resource' => 'refund', 'id' => 're_wait', 'paymentId' => 'tr_example', 'status' => 'canceled', 'amount' => $amount],
+            ]], '_links' => ['self' => ['href' => 'x', 'type' => 'application/hal+json'], 'next' => null, 'previous' => null]]),
+        ], true);
+        $this->app->instance(PaymentGateway::class, new MollieGateway($client));
+        Event::fake([PaymentRefunded::class, RefundReversed::class]);
+        $payment = $this->brandedPayment(['provider' => 'mollie', 'provider_id' => 'tr_example', 'fulfilled_at' => now()]);
+        app(Refunds::class)->record($payment, 300, 're_old');
+        DB::table('payment_refund_requests')->insert(['payment_id' => $payment->id, 'token' => (string) Str::uuid(), 'reference' => 're_wait', 'created_at' => now(), 'amount_cent' => 300, 'lines' => '[]']);
+        $this->postJson('/!/statamic-payments/webhook', ['id' => 'tr_example'])->assertOk();
+        $this->assertDatabaseCount('payment_refund_requests', 0);
+        $this->assertSame(0, $payment->fresh()->refunded_cent);
+        Event::assertDispatchedTimes(RefundReversed::class, 1);
+    }
+
+    #[Test]
+    public function reversal_restores_only_the_failed_line(): void
+    {
+        Event::fake([PaymentRefunded::class, RefundReversed::class]);
+        $payment = $this->payment();
+        $refunds = app(Refunds::class);
+        $allocation = app(RefundLines::class);
+        foreach (['cd' => 300, 'shirt' => 1600] as $product => $amount) {
+            $item = $payment->items()->create(['product' => $product, 'name' => $product, 'amount_cent' => $amount]);
+            $lines = $allocation->quote($payment->fresh(), [['payment_item_id' => $item->id, 'quantity' => 1]]);
+            $refunds->record($payment, $amount, 're_'.$product, $lines);
+        }
+        $refunds->releaseFailed($payment, ['id' => 're_shirt', 'amount' => 1600]);
+        $this->assertSame(300, $payment->fresh()->refunded_cent);
+        $this->assertNotNull($payment->fresh()->refunded_at);
+        $this->assertSame(['re_cd'], $payment->fresh()->meta['refunds']);
+        $this->assertSame([$item->id], array_keys($allocation->available($payment->fresh())));
+        Event::assertDispatched(RefundReversed::class, fn ($event) => $event->amountCent === 1600 && $event->lines === $lines);
+    }
+
     #[Test]
     public function unallocated_money_blocks_new_line_refunds(): void
     {
@@ -129,8 +239,8 @@ class CpScreenTest extends TestCase
         $url = "/cp/utilities/payments/$payment->id/refund";
         $this->actingAs($this->user());
         $data = ['lines' => [['payment_item_id' => $item->id, 'quantity' => 1]]];
-        $this->postJson($url, $data)->assertNotFound();
         $context = $this->refundBrand();
+        $this->assertFalse(app(RefundRequests::class)->ownsPayment(new Payment(['brand_id' => 0])));
         $context->id = null;
         $this->postJson($url, $data)->assertNotFound();
         $context->id = 8;
@@ -147,7 +257,7 @@ class CpScreenTest extends TestCase
         if (! class_exists(MockMollieClient::class)) {
             $this->markTestSkipped('Mollie v2 lacks the mock client');
         }
-        $client = new MockMollieClient([CreatePaymentRefundRequest::class => MockResponse::error(422, 'Rejected', 'Amount refused')]);
+        $client = new MockMollieClient([GetPaginatedPaymentRefundsRequest::class => $this->emptyRefunds(), CreatePaymentRefundRequest::class => MockResponse::error(422, 'Rejected', 'Amount refused')]);
         $this->app->instance(MollieGateway::class, new MollieGateway($client));
         $payment = $this->brandedPayment(['provider' => 'mollie', 'provider_id' => 'tr_test']);
         $item = $payment->items()->create(['product' => 'cd', 'name' => 'CD', 'amount_cent' => 300]);
@@ -164,6 +274,7 @@ class CpScreenTest extends TestCase
         config(['statamic-payments.stripe.key' => 'test']);
         Http::fake([
             '*/v1/invoices/in_cycle' => Http::response(['payment_intent' => 'pi_cycle']),
+            '*/v1/refunds?*' => Http::response(['data' => []]),
             '*/v1/refunds' => Http::sequence()->push([], 400)->push(['id' => 're_cycle', 'status' => 'succeeded']),
         ]);
         Event::fake([PaymentRefunded::class]);
@@ -225,6 +336,10 @@ class CpScreenTest extends TestCase
                 '_links' => ['self' => ['href' => 'https://api.mollie.com/v2/payments/tr_example', 'type' => 'application/hal+json']],
             ]),
             GetPaginatedPaymentRefundsRequest::class => function () use (&$metadata) {
+                if ($metadata === null) {
+                    return $this->emptyRefunds();
+                }
+
                 return MockResponse::ok(['count' => 1, '_embedded' => ['refunds' => [[
                     'resource' => 'refund', 'id' => 're_example', 'paymentId' => 'tr_example', 'status' => 'refunded',
                     'amount' => ['value' => '3.00', 'currency' => 'EUR'], 'metadata' => $metadata,
@@ -255,6 +370,7 @@ class CpScreenTest extends TestCase
         config(['statamic-payments.stripe.key' => 'test']);
         Http::fake([
             '*/v1/checkout/sessions/cs_test' => Http::response(['payment_intent' => 'pi_resolved']),
+            '*/v1/refunds?*' => Http::response(['data' => []]),
             '*/v1/refunds' => Http::failedConnection(),
         ]);
         Event::fake([PaymentRefunded::class]);
@@ -292,7 +408,8 @@ class CpScreenTest extends TestCase
     public function stripe_refunds_shipping_and_discounted_units_once_after_confirmation(): void
     {
         config(['statamic-payments.stripe.key' => 'test']);
-        Http::fake(['*/v1/refunds' => Http::sequence()->push(['id' => 're_test', 'status' => 'succeeded'])->push(['id' => 're_last', 'status' => 'succeeded'])]);
+        Http::fake(['*/v1/refunds?*' => Http::sequence()->push(['data' => []])->push(['data' => [['id' => 're_test', 'amount' => 1100, 'status' => 'succeeded']]]),
+            '*/v1/refunds' => Http::sequence()->push(['id' => 're_test', 'status' => 'succeeded'])->push(['id' => 're_last', 'status' => 'succeeded'])]);
         Event::fake([PaymentRefunded::class]);
         $payment = $this->brandedPayment(['provider' => 'stripe', 'provider_id' => 'pi_test']);
         $cd = $payment->items()->create(['product' => 'cd', 'name' => 'CD', 'quantity' => 2, 'amount_cent' => 800, 'discount_cent' => 1]);
@@ -310,8 +427,8 @@ class CpScreenTest extends TestCase
         $confirm = ['token' => $token, 'confirmed' => true];
         $this->postJson($url, $confirm)->assertNoContent();
         $this->postJson($url, $confirm)->assertConflict();
-        Http::assertSentCount(1);
-        Http::assertSent(fn ($request) => $request['payment_intent'] === 'pi_test' && (int) $request['amount'] === 1100 && $request->hasHeader('Idempotency-Key', $token));
+        $this->assertCount(1, Http::recorded(fn ($request) => $request->method() === 'POST'));
+        Http::assertSent(fn ($request) => $request->method() === 'POST' && $request['payment_intent'] === 'pi_test' && (int) $request['amount'] === 1100 && $request->hasHeader('Idempotency-Key', $token));
 
         $this->assertFalse(app(Refunds::class)->record($payment, 1100, 're_test'));
         $this->assertSame(1100, $payment->fresh()->refunded_cent);
@@ -332,7 +449,7 @@ class CpScreenTest extends TestCase
         if (! class_exists(MockMollieClient::class)) {
             $this->markTestSkipped('Mollie v2 lacks the mock client');
         }
-        $client = new MockMollieClient([CreatePaymentRefundRequest::class => MockResponse::ok([
+        $client = new MockMollieClient([GetPaginatedPaymentRefundsRequest::class => $this->emptyRefunds(), CreatePaymentRefundRequest::class => MockResponse::ok([
             'resource' => 'refund', 'id' => 're_mollie', 'status' => 'pending', 'paymentId' => 'tr_example',
             'amount' => ['currency' => 'EUR', 'value' => '3.00'],
         ])], true);
@@ -346,7 +463,7 @@ class CpScreenTest extends TestCase
         $confirm = ['token' => $quote->json('token'), 'confirmed' => true];
         $this->postJson($url, $confirm)->assertNoContent();
         $this->postJson($url, $confirm)->assertConflict();
-        $client->assertSentCount(1);
+        $client->assertSentCount(2);
         Event::assertNotDispatched(PaymentRefunded::class);
 
         $refunds = app(Refunds::class);

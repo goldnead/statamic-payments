@@ -168,12 +168,8 @@ class Withdrawals
             return null;
         }
 
-        if (! $received) {
-            // Preserve the payment clock for unclassified legacy orders without items or a shop.
-            $legacy = $payment->items->isEmpty() && ! app()->bound(GoodsReceipt::class);
-            if (! $this->allDigital($payment, $legacy)) {
-                return null;
-            }
+        if (! $received && ! $this->allDigital($payment)) {
+            return null;
         }
 
         $start = $received ? Carbon::instance($received) : ($payment->paid_at ?? $payment->created_at);
@@ -187,13 +183,13 @@ class Withdrawals
         return $withdrawal->confirmed_at->lessThanOrEqualTo($start->copy()->addDays($days)->endOfDay());
     }
 
-    private function allDigital(Payment $payment, bool $legacyDefault = false): bool
+    private function allDigital(Payment $payment): bool
     {
         try {
-            return Brands::runFor($payment->brand_id, function () use ($payment, $legacyDefault) {
+            return Brands::runFor($payment->brand_id, function () use ($payment) {
                 $catalogue = app(Catalogue::class);
                 if ($payment->items->isEmpty()) {
-                    return ($catalogue->find($payment->product)['digital'] ?? $legacyDefault) === true;
+                    return ($catalogue->find($payment->product)['digital'] ?? false) === true;
                 }
 
                 return $payment->items->every(fn ($item) => ($item->meta['digital'] ?? false) === true);

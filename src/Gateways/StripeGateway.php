@@ -6,6 +6,7 @@ use Goldnead\StatamicPayments\Contracts\ListsSubscriptions;
 use Goldnead\StatamicPayments\Contracts\PausesSubscriptions;
 use Goldnead\StatamicPayments\Contracts\ReadsCardExpiry;
 use Goldnead\StatamicPayments\Contracts\RefundGateway;
+use Goldnead\StatamicPayments\Contracts\RefundHistory;
 use Goldnead\StatamicPayments\Contracts\SubscriptionGateway;
 use Goldnead\StatamicPayments\Contracts\UpdatesSubscriptions;
 use Goldnead\StatamicPayments\Models\Payment;
@@ -52,7 +53,7 @@ use RuntimeException;
  * **Which payment methods appear is the Stripe account's business**, exactly as
  * it is Mollie's. No method picker, no wallet buttons, nothing set here.
  */
-class StripeGateway implements ListsSubscriptions, PausesSubscriptions, ReadsCardExpiry, RefundGateway, SubscriptionGateway, UpdatesSubscriptions
+class StripeGateway implements ListsSubscriptions, PausesSubscriptions, ReadsCardExpiry, RefundGateway, RefundHistory, SubscriptionGateway, UpdatesSubscriptions
 {
     /**
      * Pinned, so Stripe changing its default shape is a decision and not a Tuesday.
@@ -289,34 +290,52 @@ class StripeGateway implements ListsSubscriptions, PausesSubscriptions, ReadsCar
      * running total — booking that would count the first refund a second time
      * when the second one arrives.
      *
-     * @return array<int, array{id: string, amount: int, token?: string}>
+     * @return list<array{id:string,amount:int,token?:string,pending?:bool,failed?:bool}>
      */
-    public function refundsFor(string $chargeId): array
+    public function refundsFor(string $chargeId, bool $includeUnsettled = false): array
     {
-        $list = $this->get('/v1/refunds', ['charge' => $chargeId, 'limit' => 100]);
-
+        $query = [str_starts_with($chargeId, 'pi_') ? 'payment_intent' : 'charge' => $chargeId, 'limit' => 100];
         $refunds = [];
-
-        foreach ((array) ($list['data'] ?? []) as $refund) {
-            if (! is_array($refund)) {
-                continue;
+        $seen = [];
+        do {
+            $list = $this->get('/v1/refunds', $query);
+            if (! is_array($list['data'] ?? null)) {
+                throw new ProviderUnavailable('Missing Stripe refund list.');
             }
+            $cursor = null;
+            foreach ($list['data'] as $refund) {
+                $id = $refund['id'] ?? null;
+                $amount = $refund['amount'] ?? null;
+                $status = $refund['status'] ?? null;
+                if (! is_string($id) || $id === '' || ! is_int($amount) || $amount <= 0) {
+                    if ($includeUnsettled) {
+                        throw new ProviderUnavailable('Invalid Stripe refund.');
+                    }
 
-            $id = $refund['id'] ?? null;
-            $amount = $refund['amount'] ?? null;
-
-            // Only a refund that actually succeeded. Stripe keeps `failed` and
-            // `canceled` ones in the same list, and booking those would show a
-            // buyer money back that never left the account.
-            if (is_string($id) && $id !== '' && is_int($amount) && $amount > 0
-                && ($refund['status'] ?? null) === 'succeeded') {
+                    continue;
+                }
+                $cursor = $id;
                 $row = ['id' => $id, 'amount' => $amount];
+                if ($status !== 'succeeded') {
+                    if (! $includeUnsettled) {
+                        continue;
+                    }
+                    $row[in_array($status, ['failed', 'canceled'], true) ? 'failed' : 'pending'] = true;
+                }
                 if (is_string($token = $refund['metadata']['payments_refund'] ?? null)) {
                     $row['token'] = $token;
                 }
                 $refunds[] = $row;
             }
-        }
+            if (empty($list['has_more'])) {
+                break;
+            }
+            if (! $cursor || isset($seen[$cursor])) {
+                throw new ProviderUnavailable('Incomplete Stripe refund list.');
+            }
+            $seen[$cursor] = true;
+            $query['starting_after'] = $cursor;
+        } while (true);
 
         return $refunds;
     }

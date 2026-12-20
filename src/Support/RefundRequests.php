@@ -3,6 +3,7 @@
 namespace Goldnead\StatamicPayments\Support;
 
 use Goldnead\StatamicPayments\Contracts\RefundGateway;
+use Goldnead\StatamicPayments\Contracts\RefundHistory;
 use Goldnead\StatamicPayments\Models\Payment;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
@@ -18,7 +19,7 @@ class RefundRequests
     {
         $owner = (int) $payment->brand_id;
 
-        return $owner > 0 && Brands::readerId() === $owner;
+        return Brands::mode() === Brands::SINGLE || ($owner > 0 && Brands::readerId() === $owner);
     }
 
     public function enabled(Payment $payment): bool
@@ -31,7 +32,9 @@ class RefundRequests
 
     public function pending(Payment $payment): bool
     {
-        return DB::table('payment_refund_requests')->where('payment_id', $payment->id)->exists();
+        return DB::table('payment_refund_requests')->where('payment_id', $payment->id)
+            ->where(fn ($query) => $query->whereNotNull('reference')->orWhere('created_at', '>=', now()->subMinutes(15)))
+            ->exists();
     }
 
     public function preview(Payment $payment, array $selection): array
@@ -61,14 +64,36 @@ class RefundRequests
         abort_unless($quote && $quote['token'] === $token && $quote['expires'] >= now()->timestamp, 409);
 
         $gateway = $this->gateway($payment);
+        abort_unless($gateway instanceof RefundHistory, 422);
         try {
-            DB::transaction(function () use ($payment, $quote, $token) {
+            $history = $gateway->refundsFor($quote['target'], true);
+        } catch (Throwable $e) {
+            report($e);
+            abort(502, __('statamic-payments::messages.refund_check'));
+        }
+
+        try {
+            DB::transaction(function () use ($payment, $quote, $token, $history) {
                 $fresh = Payment::query()->lockForUpdate()->findOrFail($payment->id);
                 abort_unless($this->ownsPayment($fresh) && (int) $fresh->brand_id === $quote['brand_id']
                     && $this->enabled($fresh) && $fresh->provider_id === $quote['provider_id']
                     && $fresh->currency === $quote['currency'] && (int) $fresh->refunded_cent === $quote['refunded']
                     && $this->allocation->quote($fresh, $quote['lines']) === $quote['lines'], 409);
 
+                // Dashboard movements have no allocation. Even a small difference
+                // could consume precisely the item being confirmed.
+                $known = DB::table('payment_refunds')->where('payment_id', $fresh->id)
+                    ->whereNull('reversed_at')->pluck('amount_cent', 'reference');
+                foreach ($history as $refund) {
+                    if ($refund['failed'] ?? false) {
+                        continue;
+                    }
+                    abort_if(($refund['pending'] ?? false) || (int) $known->pull($refund['id']) !== $refund['amount'], 409);
+                }
+                abort_unless($known->isEmpty(), 409);
+
+                DB::table('payment_refund_requests')->where('payment_id', $fresh->id)
+                    ->whereNull('reference')->where('created_at', '<', now()->subMinutes(15))->delete();
                 DB::table('payment_refund_requests')->insert([
                     'payment_id' => $payment->id,
                     'token' => $token,

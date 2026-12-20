@@ -2,11 +2,14 @@
 
 namespace Goldnead\StatamicPayments\Http\Controllers\Cp;
 
+use Goldnead\StatamicPayments\Http\Requests\RefundRequest;
 use Goldnead\StatamicPayments\Http\Resources\Cp\PaymentDetail;
 use Goldnead\StatamicPayments\Http\Resources\Cp\PaymentsCollection;
 use Goldnead\StatamicPayments\Models\Payment;
 use Goldnead\StatamicPayments\Support\Brands;
 use Goldnead\StatamicPayments\Support\PurchaseSubject;
+use Goldnead\StatamicPayments\Support\RefundLines;
+use Goldnead\StatamicPayments\Support\RefundRequests;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Log;
@@ -20,11 +23,6 @@ use Statamic\Statamic;
 
 /**
  * The payments screen in the Control Panel.
- *
- * Read-only, and not a replacement for the provider dashboard: making a refund,
- * defending a dispute and payout detail live there and are more complete there.
- * What this screen answers is the question only the site can answer — was this
- * order fulfilled, was it disputed, and when.
  *
  * The Inertia response carries no rows. The Listing fetches them itself, which
  * is what core's own listings do; sending them along as well would query the
@@ -105,10 +103,37 @@ class PaymentsController extends CpController
         abort_if($payment === null, 404);
         abort_if($this->belongsToAnotherBrand($payment), 404);
 
+        $refund = null;
+        $requests = app(RefundRequests::class);
+        if (Gate::allows('refund payments') && $requests->ownsPayment($payment) && $requests->enabled($payment)) {
+            $refund = [
+                'url' => cp_route('utilities.payments.refund', ['payPayment' => $payment->id]),
+                'items' => app(RefundLines::class)->available($payment),
+                'pending' => $requests->pending($payment),
+            ];
+        }
+
         return Inertia::render('statamic-payments::Payments/Show', [
+            'refund' => $refund,
             'payment' => (new PaymentDetail($payment))->resolve(),
             'listingUrl' => cp_route('utilities.payments'),
         ]);
+    }
+
+    public function refund(RefundRequest $request, RefundRequests $requests, string $payPayment)
+    {
+        $payment = Payment::query()->findOrFail((int) $payPayment);
+        abort_unless($requests->ownsPayment($payment), 404);
+        abort_unless($requests->enabled($payment) && ! $requests->pending($payment), 409);
+
+        $data = $request->validated();
+        if (isset($data['token'])) {
+            $requests->confirm($payment, $data['token']);
+
+            return response()->noContent();
+        }
+
+        return response()->json($requests->preview($payment, $data['lines']));
     }
 
     /**

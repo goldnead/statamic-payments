@@ -4,6 +4,7 @@ namespace Goldnead\StatamicPayments\Tests\Feature;
 
 use Goldnead\StatamicPayments\Events\PaymentFailed;
 use Goldnead\StatamicPayments\Events\PaymentPaid;
+use Goldnead\StatamicPayments\Events\PaymentRefunded;
 use Goldnead\StatamicPayments\Models\Payment;
 use Goldnead\StatamicPayments\Models\Subscription;
 use Goldnead\StatamicPayments\Tests\TestCase;
@@ -12,6 +13,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
 use PHPUnit\Framework\Attributes\Test;
 
@@ -108,6 +110,59 @@ class StripeWebhookTest extends TestCase
     }
 
     // ------------------------------------------------------------- signature
+
+    #[Test]
+    public function pending_charge_refund_waits_for_successful_update(): void
+    {
+        $payment = $this->stripePayment('pi_pending');
+        $payment->update(['status' => Payment::STATUS_PAID]);
+        Event::fake([PaymentRefunded::class]);
+        $refund = ['id' => 're_pending', 'charge' => 'ch_pending', 'amount' => 1900, 'payment_intent' => 'pi_pending'];
+        Http::fake([
+            '*/v1/checkout/sessions?*' => Http::response(['data' => []]),
+            '*/v1/refunds?*' => Http::response(['data' => [$refund + ['status' => 'pending']]]),
+            '*/v1/refunds/re_pending' => Http::response($refund + ['status' => 'succeeded']),
+        ]);
+        $this->deliver($this->body('evt_pending', 'charge.refunded', ['id' => 'ch_pending', 'payment_intent' => 'pi_pending']))->assertOk();
+        $this->assertSame(0, $payment->fresh()->refunded_cent);
+        Event::assertNotDispatched(PaymentRefunded::class);
+        foreach (['evt_updated', 'evt_repeat'] as $event) {
+            $this->deliver($this->body($event, 'refund.updated', $refund + ['status' => 'succeeded']))->assertOk();
+        }
+        $this->assertSame(1900, $payment->fresh()->refunded_cent);
+        Event::assertDispatchedTimes(PaymentRefunded::class, 1);
+    }
+
+    #[Test]
+    public function failed_refund_releases_only_the_matching_request(): void
+    {
+        $payment = $this->stripePayment('pi_failed');
+        $token = (string) Str::uuid();
+        DB::table('payment_refund_requests')->insert(['payment_id' => $payment->id, 'token' => $token, 'created_at' => now(), 'amount_cent' => 300, 'lines' => '[]']);
+        $refund = ['id' => 're_failed', 'charge' => 'ch_failed', 'payment_intent' => 'pi_failed', 'amount' => 300, 'status' => 'failed', 'metadata' => ['payments_refund' => $token]];
+        Http::fake([
+            '*/v1/checkout/sessions?*' => Http::response(['data' => []]),
+            '*/v1/refunds/re_failed' => Http::response($refund),
+        ]);
+        $this->deliver($this->body('evt_failed', 'refund.failed', $refund))->assertOk();
+        $this->assertDatabaseCount('payment_refund_requests', 0);
+        $this->assertSame(0, $payment->fresh()->refunded_cent);
+    }
+
+    #[Test]
+    public function direct_charge_refund_recovers_a_lost_response(): void
+    {
+        $payment = $this->stripePayment('ch_direct');
+        $payment->update(['status' => Payment::STATUS_PAID]);
+        $item = $payment->items()->create(['product' => 'cd', 'name' => 'CD', 'amount_cent' => 300]);
+        $token = (string) Str::uuid();
+        DB::table('payment_refund_requests')->insert(['payment_id' => $payment->id, 'token' => $token, 'created_at' => now(), 'amount_cent' => 300, 'lines' => json_encode([['payment_item_id' => $item->id, 'amount_cent' => 300, 'quantity' => 1]])]);
+        Http::fake(['*/v1/refunds?*' => Http::response(['data' => [['id' => 're_direct', 'amount' => 300, 'status' => 'succeeded', 'metadata' => ['payments_refund' => $token]]]])]);
+        $this->deliver($this->body('evt_direct', 'charge.refunded', ['id' => 'ch_direct']))->assertOk();
+        $this->assertSame(300, $payment->fresh()->refunded_cent);
+        $this->assertDatabaseCount('payment_refund_requests', 0);
+        $this->assertNotNull(DB::table('payment_refunds')->value('lines'));
+    }
 
     #[Test]
     public function a_signed_delivery_is_acted_on(): void

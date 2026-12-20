@@ -8,17 +8,14 @@ use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 use Throwable;
 
 /**
  * Recording that money went back.
  *
- * This addon does not *make* refunds — that happens in the provider's own
- * dashboard, where somebody with the authority to move money does it, and
- * putting a button for it behind a Control Panel permission would be a way to
- * refund a customer by misclicking. What it does is take note, so that
- * everything downstream can react: access withdrawn, a credit note written,
- * a report that does not count repaid money as revenue.
+ * Dashboard refunds arrive without lines. An originating CP request keeps
+ * the allocation until the provider confirms the movement.
  *
  * An amount and a time, never a status. An order half repaid is still a paid
  * order — the money moved and the thing was delivered — and a status forced to
@@ -26,6 +23,32 @@ use Throwable;
  */
 class Refunds
 {
+    /** @param array{id:string,amount:int,token?:string} $refund */
+    public function releaseFailed(Payment $payment, array $refund): void
+    {
+        DB::table('payment_refund_requests')->where('payment_id', $payment->id)
+            ->where('amount_cent', $refund['amount'])
+            ->where(function ($query) use ($refund) {
+                $query->where('reference', $refund['id']);
+                if (isset($refund['token']) && Str::isUuid($refund['token'])) {
+                    $query->orWhere(fn ($q) => $q->whereNull('reference')->where('token', $refund['token']));
+                }
+            })->delete();
+    }
+
+    /** @param array{id:string,amount:int,token?:string} $refund */
+    public function fromProvider(Payment $payment, array $refund): bool
+    {
+        // The webhook may beat the POST response or be the only response after a timeout.
+        if (isset($refund['token']) && Str::isUuid($refund['token'])) {
+            DB::table('payment_refund_requests')->where('payment_id', $payment->id)
+                ->where('token', $refund['token'])->whereNull('reference')
+                ->where('amount_cent', $refund['amount'])->update(['reference' => $refund['id']]);
+        }
+
+        return $this->record($payment, $refund['amount'], $refund['id']);
+    }
+
     /**
      * Note a refund against a payment.
      *
@@ -33,9 +56,10 @@ class Refunds
      * refund must not book it twice, and "the customer was refunded three
      * times" is the kind of number that ends up in an annual return.
      *
+     * @param  list<array{payment_item_id:int,quantity:int,amount_cent:int}>|null  $lines
      * @param  string|null  $reference  the provider's own id for this refund
      */
-    public function record(Payment $payment, int $amountCent, ?string $reference = null): bool
+    public function record(Payment $payment, int $amountCent, ?string $reference = null, ?array $lines = null): bool
     {
         if ($amountCent <= 0) {
             return false;
@@ -61,12 +85,47 @@ class Refunds
         // der Anspruch mit, und die erneute Zustellung bucht. Getrennt stand
         // nach einem Absturz dazwischen der Anspruch fest, die Buchung fehlte,
         // und jede weitere Meldung derselben Erstattung prallte am Anspruch ab.
-        $betrag = DB::transaction(function () use ($payment, $amountCent, $reference): ?int {
-            if ($reference !== null && ! $this->claim($payment, $amountCent, $reference)) {
-                return null;
+        $reserved = false;
+        $betrag = DB::transaction(function () use ($payment, $amountCent, $reference, $lines, &$reserved): ?int {
+            if ($reference !== null) {
+                $request = DB::table('payment_refund_requests')->where('payment_id', $payment->id)
+                    ->where('reference', $reference)->lockForUpdate()->first();
+                if ($request) {
+                    $reserved = true;
+                    $lines = json_decode($request->lines, true, flags: JSON_THROW_ON_ERROR);
+                    DB::table('payment_refund_requests')->where('token', $request->token)->delete();
+                }
+                if (! $this->claim($payment, $amountCent, $reference)) {
+                    return null;
+                }
             }
 
-            return $this->book($payment, $amountCent);
+            if ($lines === null) {
+                return $this->book($payment, $amountCent);
+            }
+
+            $allocation = app(RefundLines::class);
+            $fresh = Payment::query()->lockForUpdate()->findOrFail($payment->id);
+            // A reserved quote was validated under lock before submission.
+            // A later dashboard refund must not prevent its settlement.
+            if (! $reference || (! $reserved && $allocation->quote($fresh, $lines) != $lines)
+                || array_sum(array_column($lines, 'amount_cent')) !== $amountCent) {
+                $allocation->invalid();
+            }
+            if ($this->book($payment, $amountCent) !== $amountCent) {
+                $allocation->invalid();
+            }
+            DB::table('payment_refunds')->where('payment_id', $payment->id)
+                ->where('reference', mb_substr($reference, 0, 191))
+                ->update(['lines' => json_encode($lines, JSON_THROW_ON_ERROR)]);
+
+            if ($reserved) {
+                // A failed listener must restore the reservation along with the booking.
+                $updated = $fresh->refresh();
+                PaymentRefunded::dispatch($updated, $amountCent, $updated->refunded_cent >= $updated->amount_cent, $lines);
+            }
+
+            return $amountCent;
         });
 
         if ($betrag === null) {
@@ -82,6 +141,10 @@ class Refunds
             return false;
         }
 
+        if ($reserved) {
+            return true;
+        }
+
         $frisch = $payment->fresh() ?? $payment;
 
         try {
@@ -89,6 +152,7 @@ class Refunds
                 $frisch,
                 $betrag,
                 $frisch->refunded_cent >= $frisch->amount_cent,
+                $lines,
             );
         } catch (Throwable $e) {
             // Wirft ein Listener (Zugang entziehen, Mail), stuenden Anspruch und

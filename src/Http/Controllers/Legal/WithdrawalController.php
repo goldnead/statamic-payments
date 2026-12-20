@@ -107,9 +107,10 @@ class WithdrawalController extends Controller
         // Seite mit dem ersten Zeitpunkt. Wer die Notiz nicht hat, darf eine
         // fremde Erklärung nicht bestätigen — auch wenn der Schaden klein
         // wäre, ist es nicht seine.
-        if (! $withdrawal->isConfirmed()) {
-            abort_unless($this->declaredHere($request, $withdrawal), 404);
+        $declaredHere = $this->declaredHere($request, $withdrawal);
+        abort_unless($withdrawal->isConfirmed() || $declaredHere, 404);
 
+        if ($declaredHere) {
             $this->withdrawals->confirm($withdrawal);
         }
 

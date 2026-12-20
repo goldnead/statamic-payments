@@ -2,6 +2,8 @@
 
 namespace Goldnead\StatamicPayments\Legal;
 
+use Goldnead\StatamicPayments\Contracts\GoodsReceipt;
+use Goldnead\StatamicPayments\Events\WithdrawalConfirmed;
 use Goldnead\StatamicPayments\Facades\PaymentLog;
 use Goldnead\StatamicPayments\Legal\Mail\WithdrawalNotice;
 use Goldnead\StatamicPayments\Legal\Mail\WithdrawalReceipt;
@@ -9,7 +11,9 @@ use Goldnead\StatamicPayments\Models\Payment;
 use Goldnead\StatamicPayments\Models\Withdrawal;
 use Goldnead\StatamicPayments\Portal\EmailAddress;
 use Goldnead\StatamicPayments\Support\Brands;
+use Goldnead\StatamicPayments\Support\Catalogue;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
 use Throwable;
@@ -76,20 +80,34 @@ class Withdrawals
      */
     public function confirm(Withdrawal $withdrawal): Withdrawal
     {
-        $claimed = Withdrawal::query()
-            ->whereKey($withdrawal->getKey())
-            ->whereNull('confirmed_at')
-            ->update(['confirmed_at' => Carbon::now(), 'updated_at' => Carbon::now()]);
+        $claimed = DB::transaction(function () use ($withdrawal) {
+            $updated = Withdrawal::query()->whereKey($withdrawal->getKey())->whereNull('confirmed_at')
+                ->update(['confirmed_at' => Carbon::now(), 'updated_at' => Carbon::now(), 'confirmation_event_pending' => true]);
+            if ($updated === 1) {
+                $this->attach($withdrawal->refresh());
+            }
 
-        if ($claimed !== 1) {
-            return $withdrawal->fresh() ?? $withdrawal;
-        }
+            return $updated === 1;
+        });
 
         $withdrawal = $withdrawal->fresh() ?? $withdrawal;
+        if ($claimed) {
+            $this->acknowledge($withdrawal);
+            $this->notify($withdrawal);
+        }
 
-        $this->attach($withdrawal);
-        $this->acknowledge($withdrawal);
-        $this->notify($withdrawal);
+        // Keep the original confirmation and both mail receipts on a failed delivery.
+        try {
+            DB::transaction(function () use ($withdrawal) {
+                $pending = Withdrawal::query()->whereKey($withdrawal->getKey())
+                    ->where('confirmation_event_pending', true)->update(['confirmation_event_pending' => false]);
+                if ($pending === 1) {
+                    WithdrawalConfirmed::dispatch($withdrawal, $withdrawal->payment);
+                }
+            });
+        } catch (Throwable $e) {
+            report($e);
+        }
 
         return $withdrawal->fresh() ?? $withdrawal;
     }
@@ -140,7 +158,25 @@ class Withdrawals
             return null;
         }
 
-        $start = $payment->paid_at ?? $payment->created_at;
+        try {
+            $received = app()->bound(GoodsReceipt::class)
+                ? Brands::runFor($payment->brand_id, fn () => app(GoodsReceipt::class)->receivedAt($payment))
+                : null;
+        } catch (Throwable $e) {
+            report($e);
+
+            return null;
+        }
+
+        if (! $received) {
+            // Preserve the payment clock for unclassified legacy orders without items or a shop.
+            $legacy = $payment->items->isEmpty() && ! app()->bound(GoodsReceipt::class);
+            if (! $this->allDigital($payment, $legacy)) {
+                return null;
+            }
+        }
+
+        $start = $received ? Carbon::instance($received) : ($payment->paid_at ?? $payment->created_at);
 
         if ($start === null) {
             return null;
@@ -149,6 +185,24 @@ class Withdrawals
         $days = max(0, (int) config('statamic-payments.withdrawal.days', 14));
 
         return $withdrawal->confirmed_at->lessThanOrEqualTo($start->copy()->addDays($days)->endOfDay());
+    }
+
+    private function allDigital(Payment $payment, bool $legacyDefault = false): bool
+    {
+        try {
+            return Brands::runFor($payment->brand_id, function () use ($payment, $legacyDefault) {
+                $catalogue = app(Catalogue::class);
+                if ($payment->items->isEmpty()) {
+                    return ($catalogue->find($payment->product)['digital'] ?? $legacyDefault) === true;
+                }
+
+                return $payment->items->every(fn ($item) => ($item->meta['digital'] ?? false) === true);
+            });
+        } catch (Throwable $e) {
+            report($e);
+
+            return false;
+        }
     }
 
     protected function attach(Withdrawal $withdrawal): void
@@ -164,7 +218,7 @@ class Withdrawals
             // Die Marke der Zahlung, nicht die des Formulars: das Formular
             // steht meist außerhalb jedes Markenkontexts.
             'brand_id' => $payment->brand_id,
-            'right_expired_hint' => $payment->consent_at !== null,
+            'right_expired_hint' => $payment->consent_at !== null && $this->allDigital($payment),
         ])->save();
     }
 

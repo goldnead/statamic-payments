@@ -5,6 +5,7 @@ namespace Goldnead\StatamicPayments\Gateways;
 use Goldnead\StatamicPayments\Contracts\ListsSubscriptions;
 use Goldnead\StatamicPayments\Contracts\MandateGateway;
 use Goldnead\StatamicPayments\Contracts\ReadsCardExpiry;
+use Goldnead\StatamicPayments\Contracts\RefundGateway;
 use Goldnead\StatamicPayments\Contracts\SubscriptionGateway;
 use Goldnead\StatamicPayments\Contracts\UpdatesSubscriptions;
 use Goldnead\StatamicPayments\Models\Payment;
@@ -39,7 +40,7 @@ use Throwable;
  * uninstallable on half the versions its own composer.json promises. Found by
  * installing it, not by reading it.
  */
-class MollieGateway implements ListsSubscriptions, MandateGateway, ReadsCardExpiry, SubscriptionGateway, UpdatesSubscriptions
+class MollieGateway implements ListsSubscriptions, MandateGateway, ReadsCardExpiry, RefundGateway, SubscriptionGateway, UpdatesSubscriptions
 {
     public function supportsFollowUp(): bool
     {
@@ -464,7 +465,7 @@ class MollieGateway implements ListsSubscriptions, MandateGateway, ReadsCardExpi
      * geschluckt: eine leere Liste hiesse „nichts erstattet", der Webhook
      * antwortete 200 und Mollie fragte nie wieder.
      *
-     * @return list<array{id: string, amount: int}>
+     * @return list<array{id: string, amount: int, token?: string}>
      */
     protected function refunds(mixed $payment): array
     {
@@ -495,7 +496,12 @@ class MollieGateway implements ListsSubscriptions, MandateGateway, ReadsCardExpi
                 $cent = Money::toMinorUnits((string) $betrag->value, (string) ($betrag->currency ?? ''));
 
                 if ($cent > 0) {
-                    $refunds[] = ['id' => $id, 'amount' => $cent];
+                    $row = ['id' => $id, 'amount' => $cent];
+                    $metadata = (array) ($refund->metadata ?? []);
+                    if (is_string($token = $metadata['payments_refund'] ?? null)) {
+                        $row['token'] = $token;
+                    }
+                    $refunds[] = $row;
                 }
             }
 
@@ -648,5 +654,23 @@ class MollieGateway implements ListsSubscriptions, MandateGateway, ReadsCardExpi
         return is_string($kandidat) && $kandidat !== ''
             ? mb_substr($kandidat, 0, 32)
             : null;
+    }
+
+    public function refundTarget(string $providerId): string
+    {
+        return $providerId;
+    }
+
+    public function refund(string $target, int $amountCent, string $currency, string $token): array
+    {
+        $refund = $this->client->paymentRefunds->createForId($target, [
+            'amount' => ['currency' => $currency, 'value' => Money::format($amountCent, $currency)],
+            'metadata' => ['payments_refund' => $token],
+        ]);
+        if (empty($refund->id) || ! in_array($refund->status, ['queued', 'pending', 'processing', 'refunded'], true)) {
+            throw new ProviderUnavailable('Mollie did not confirm the refund request.');
+        }
+
+        return ['reference' => $refund->id, 'completed' => $refund->status === 'refunded'];
     }
 }

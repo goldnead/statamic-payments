@@ -167,7 +167,7 @@ class Fulfilment
         $refunds = app(Refunds::class);
 
         foreach ($remote->refunds as $refund) {
-            $refunds->record($payment, $refund['amount'], $refund['id']);
+            $refunds->fromProvider($payment, $refund);
         }
     }
 

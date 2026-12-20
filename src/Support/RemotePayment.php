@@ -136,7 +136,7 @@ final readonly class RemotePayment
          * Vom Anbieter gelesen, nie vom Aufrufer: wer sie behaupten duerfte,
          * duerfte fremden Zugang entziehen.
          *
-         * @var list<array{id: string, amount: int}>
+         * @var list<array{id: string, amount: int, token?: string}>
          */
         public array $refunds = [],
     ) {}

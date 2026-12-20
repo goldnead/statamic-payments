@@ -203,6 +203,7 @@ class StripeWebhookController
             'payment_intent.payment_failed' => $this->fulfil($gateway, $object, $announcesFailure),
 
             'charge.refunded' => $this->refund($gateway, $object),
+            'refund.updated', 'refund.failed' => $this->refundChanged($gateway, $object),
 
             // The bank taking money back. `created` and not `closed`: a dispute
             // that has been opened has already removed the money, and waiting
@@ -339,6 +340,20 @@ class StripeWebhookController
             ->first();
     }
 
+    private function refundChanged(StripeGateway $gateway, array $object): void
+    {
+        if (! is_string($id = $object['id'] ?? null) || $id === '') {
+            return;
+        }
+        // Events can arrive out of order. Always read the current outcome.
+        $refund = $gateway->fetchRefund($id);
+        if (($refund['id'] ?? null) !== $id || ! is_string($charge = $refund['charge'] ?? null)
+            || ! is_int($amount = $refund['amount'] ?? null) || $amount <= 0) {
+            return;
+        }
+        $this->refund($gateway, ['id' => $charge, 'payment_intent' => $refund['payment_intent'] ?? null], $refund);
+    }
+
     /** Whether this provider id is one this site actually stamped on a row. */
     protected function hasRow(StripeGateway $gateway, string $providerId): bool
     {
@@ -359,7 +374,7 @@ class StripeWebhookController
      *
      * @param  array<string, mixed>  $charge
      */
-    protected function refund(StripeGateway $gateway, array $charge): void
+    protected function refund(StripeGateway $gateway, array $charge, ?array $changed = null): void
     {
         $chargeId = is_string($charge['id'] ?? null) && $charge['id'] !== '' ? $charge['id'] : null;
         $intentId = is_string($charge['payment_intent'] ?? null) && $charge['payment_intent'] !== '' ? $charge['payment_intent'] : null;
@@ -370,13 +385,8 @@ class StripeWebhookController
             return;
         }
 
-        // Dieselbe Auflösung wie beim Widerspruch, und aus demselben Grund: die
-        // Zeile einer Abo-Rate traegt die Rechnungskennung, nicht die Session
-        // und nicht den Intent. Bis hierher fand eine Erstattung auf eine Rate
-        // gar keine Zeile — und die beiden Geschwister-Behandlungen
-        // unterschiedlich zu lassen waere ein Unterschied, den niemand gewollt
-        // hat.
-        $payment = ($intentId === null ? null : $this->paymentFor($gateway, $intentId))
+        $payment = Payment::query()->where('provider', $gateway->provider())->where('provider_id', $chargeId)->first()
+            ?? ($intentId === null ? null : $this->paymentFor($gateway, $intentId))
             ?? $this->paymentForInvoice($gateway, $chargeId);
 
         if (! $payment) {
@@ -392,9 +402,24 @@ class StripeWebhookController
 
         $refunds = app(Refunds::class);
 
-        Brands::runFor($payment->brand_id, function () use ($gateway, $chargeId, $refunds, $payment) {
+        Brands::runFor($payment->brand_id, function () use ($gateway, $chargeId, $refunds, $payment, $changed) {
+            if ($changed !== null) {
+                $token = $changed['metadata']['payments_refund'] ?? null;
+                $row = ['id' => $changed['id'], 'amount' => $changed['amount']];
+                if (is_string($token)) {
+                    $row['token'] = $token;
+                }
+                if (($changed['status'] ?? null) === 'succeeded') {
+                    $refunds->fromProvider($payment, $row);
+                } elseif (in_array($changed['status'] ?? null, ['failed', 'canceled'], true)) {
+                    $refunds->releaseFailed($payment, $row);
+                }
+
+                return;
+            }
+
             foreach ($gateway->refundsFor($chargeId) as $refund) {
-                $refunds->record($payment, $refund['amount'], $refund['id']);
+                $refunds->fromProvider($payment, $refund);
             }
         });
     }

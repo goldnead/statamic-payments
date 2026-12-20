@@ -1,5 +1,36 @@
 # Changelog
 
+## 1.34.0 — 2026-12-20
+
+### Added
+
+- Bind `Goldnead\StatamicPayments\Contracts\HoldsStock` to reserve physical products during checkout. A refused hold rolls back checkout. Failed payments and expired holds release stock. Resume can reuse a recent open checkout created directly from the same reminder. A new checkout releases holds across the entire resume tree and reserves stock in one transaction.
+- Recurring charges reserve physical items from the current catalogue and commit them during fulfilment. If reservation or booking fails with `false`, the paid cycle still counts towards the existing subscription. The payment carries `meta.stock_unavailable` and emits `StockUnavailableAfterPayment`. Hold shipment for review.
+- A payment received after release sets `meta.stock_unavailable` and dispatches `StockUnavailableAfterPayment` before `PaymentPaid`. Check this flag before shipping.
+- Webhook Manager exposes `payment.stock_status` and the `payments.stock_unavailable` trigger. Unavailable orders cannot start or replace agreements.
+- `PaymentRefunded` and `RefundReversed` carry the optional `refundId` (the primary key of `payment_refunds`).
+- Checkout records `price_bound: true` on payment items for fixed-price products.
+
+### Changed
+
+- Checkout, resumed orders, one-click purchases and subscriptions protect fixed-price goods, single offers referencing them and bundles containing them from vouchers. Trial pricing applies only to the primary item. Ineffective vouchers leave no discount code. Vouchers are capped at the eligible subtotal. A fixed-price plan keeps its full price on subsequent charges.
+- Reservations use product or variant handles across offers. Checkout creation errors leave stock reserved. A failed release no longer interrupts the sweep or reminders.
+- On a trial subscription with extras, the full difference between regular and trial prices now belongs to the subscription line. Extras retain their prices. The order total stays the same, but line amounts and tax allocation across different rates can change.
+
+### Fixed
+
+- A checkout response arriving after a paid webhook preserves the payment status and stock warning.
+
+### Upgrading
+
+- Merchants who set a trial price on a `price_bound` subscription are responsible for that price. The agreed trial price applies to the primary item even when vouchers are blocked.
+- Shipping fingerprints now include physical handles and price protection. Finish open shipping checkouts before upgrading from 1.33.0. Resuming an old quote returns `shipping_changed`, and restarting can create another provider payment.
+- Allow the new nullable `payment.stock_status` field in strict webhook schemas, including installations without stock tracking. The metadata keys `stock_unavailable` and `stock_event_pending` are reserved.
+- Stock booking and the fulfilment claim share a transaction. An exception rolls both back for webhook redelivery. Keep listeners idempotent. If the sweep or a new resume releases stock before a retry succeeds, the payment is recorded with `meta.stock_unavailable`. Stop shipment and review the order for a refund.
+- Run migrations for the nullable `payments.stock_status` column. Stock tracking is optional. Implement atomic holds and idempotent releases and commits on the same database connection. Return `false` from `commit(Payment $payment): bool` for an unavailable hold, and `true` for a successful or previously completed sale.
+- Schedule `payments:sweep-abandoned` regularly even with reminders disabled. It releases unfulfilled holds after `stock.hold_days` (default 3), including outstanding holds after refunds or chargebacks. An unpaid `initiated` payment without a saved checkout URL expires sooner once it is older than `stock.orphan_minutes` (default 30). Both limits count from payment creation.
+- Set `price_bound: true` on catalogue entries that must keep their full price. Existing agreements are unchanged.
+
 ## 1.33.0 — 2026-12-20
 
 ### Added

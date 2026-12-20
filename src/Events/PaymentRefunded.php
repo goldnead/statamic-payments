@@ -26,5 +26,6 @@ class PaymentRefunded
         public readonly int $amountCent,
         public readonly bool $isFull,
         public readonly ?array $lines = null,
+        public readonly ?int $refundId = null,
     ) {}
 }

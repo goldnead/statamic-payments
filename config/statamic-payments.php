@@ -320,6 +320,9 @@ return [
 
     'webhook_url' => env('STATAMIC_PAYMENTS_WEBHOOK_URL'),
 
+    // Run payments:sweep-abandoned regularly, even with reminders disabled.
+    'stock' => ['hold_days' => 3, 'orphan_minutes' => 30],
+
     /*
     |--------------------------------------------------------------------------
     | Abandoned checkouts

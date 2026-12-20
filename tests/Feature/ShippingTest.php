@@ -32,6 +32,52 @@ class ShippingTest extends TestCase
     }
 
     #[Test]
+    public function protected_component_blocks_the_unallocated_bundle_discount(): void
+    {
+        config(['statamic-payments.products.extra' => ['amount_cent' => 100],
+            'statamic-payments.products.cd.price_bound' => true,
+            'statamic-payments.products.pack' => ['amount_cent' => 950, 'products' => ['extra', 'cd']]]);
+        $payment = app(Checkout::class)->start('pack', discount: new Discount('trial', 500),
+            details: self::DETAILS, shipping: new Shipping('post', 'Brief', 250))->payment;
+        $this->assertSame(1200, $payment->amount_cent);
+        $this->assertNull($payment->discount_code);
+    }
+
+    #[Test]
+    public function only_the_shirt_gets_the_invoice_discount_even_on_resume(): void
+    {
+        config([
+            'statamic-payments.products.noten' => ['type' => 'physical', 'amount_cent' => 2000, 'price_bound' => true, 'tax_class' => 'reduced'],
+            'statamic-payments.products.shirt' => ['type' => 'physical', 'amount_cent' => 2500],
+        ]);
+        $checkout = app(Checkout::class);
+        $shipping = new Shipping('post', 'Brief', 250);
+        $payment = $checkout->start(['noten', 'shirt'], discount: new Discount('SALE', 1000), details: self::DETAILS, shipping: $shipping)->payment;
+
+        foreach ([$payment, $checkout->resume($payment)->payment] as $order) {
+            $this->assertSame(3750, $order->amount_cent);
+            $this->assertSame([0, 1000, 0], $order->items->sortBy('id')->values()->pluck('discount_cent')->all());
+            $this->assertSame([2000, 1500, 250], $order->items->sortBy('id')->values()->map->discountedTotalCent()->all());
+        }
+    }
+
+    #[Test]
+    public function discount_is_capped_at_unprotected_merchandise(): void
+    {
+        config(['statamic-payments.products.cd.price_bound' => true,
+            'statamic-payments.products.fee' => ['amount_cent' => 500, 'setup_fee' => true],
+            'statamic-payments.products.extra' => ['amount_cent' => 100]]);
+        $start = fn ($basket) => app(Checkout::class)->start($basket, discount: new Discount('ALL', 5000),
+            details: self::DETAILS, shipping: new Shipping('post', 'Brief', 250))->payment;
+        $only = $start('cd');
+        $this->assertNull($only->discount_cent);
+        $this->assertNull($only->discount_code);
+        $payment = $start(['cd', 'fee', 'extra']);
+        $this->assertSame(100, $payment->discount_cent);
+        $this->assertSame([1000, 500, 0, 250], $payment->items->sortBy('id')->values()->map->discountedTotalCent()->all());
+    }
+
+    #[Test]
     public function physical_bundle_parts_require_shipping_on_primary_and_bump_lines(): void
     {
         config([

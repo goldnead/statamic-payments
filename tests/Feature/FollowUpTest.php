@@ -58,6 +58,17 @@ class FollowUpTest extends TestCase
     }
 
     #[Test]
+    public function protected_upsell_keeps_full_price(): void
+    {
+        config(['statamic-payments.products.begleit-cd.price_bound' => true]);
+        $this->gateway->mandates[] = 'cst_maria';
+        $payment = app(FollowUp::class)->accept($this->paidPayment(), 'begleit-cd', discount: new Discount('SALE', 240));
+        $this->assertSame(1200, $payment->amount_cent);
+        $this->assertNull($payment->discount_code);
+        $this->assertSame(0, $payment->items()->sole()->discount_cent);
+    }
+
+    #[Test]
     public function a_coupon_from_the_funnel_is_redeemed_on_the_one_click_upsell(): void
     {
         $original = $this->paidPayment();

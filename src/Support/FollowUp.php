@@ -199,7 +199,7 @@ class FollowUp
         // The row exists before the provider is called, exactly as at checkout:
         // the other order loses the payment if the process dies in between, and
         // the buyer has by then been charged.
-        $off = $discount?->against((int) $product['amount_cent']) ?? 0;
+        $off = $catalogue->priceBound($product) ? 0 : $discount?->against((int) $product['amount_cent']) ?? 0;
 
         $payment = DB::transaction(function () use ($original, $product, $context, $details, $discount, $off): Payment {
             // Die Angaben des Aufrufers kommen in dasselbe INSERT wie alles

@@ -17,6 +17,7 @@ return [
     'refused_captcha' => 'Bitte bestätige, dass du kein Roboter bist, und schick die Bestellung noch einmal ab.',
     'refused_physical_follow_up' => 'Für diesen Artikel ist eine Versandart erforderlich. Bitte starte eine neue Bestellung.',
     'refused_shipping_changed' => 'Der Warenkorb hat sich geändert. Bitte starte eine neue Bestellung, um den Versand neu zu berechnen.',
+    'refused_stock' => 'Ein Artikel ist in der gewünschten Menge nicht mehr verfügbar.',
     'refused_shipping' => 'Bitte wähle eine Versandart.',
     'refused_shipping_address' => 'Bitte gib eine Lieferanschrift an.',
     'refused_country' => 'Dieses Angebot ist in deinem Land leider nicht erhältlich.',

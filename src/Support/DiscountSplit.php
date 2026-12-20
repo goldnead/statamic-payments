@@ -26,8 +26,8 @@ namespace Goldnead\StatamicPayments\Support;
 final class DiscountSplit
 {
     /**
-     * @param  list<array{amount_cent: int, quantity: int, setup_fee?: bool}>  $lines
-     * @return list<int> the discount per line, in the order given, summing exactly to $discountCent
+     * @param  list<array{amount_cent: int, quantity: int, setup_fee?: bool, price_bound?: bool}>  $lines
+     * @return list<int> the discount per line, in the order given, capped at the eligible total
      */
     public static function across(array $lines, int $discountCent): array
     {
@@ -37,15 +37,7 @@ final class DiscountSplit
             return array_fill(0, $anzahl, 0);
         }
 
-        // Eine Einrichtungsgebühr (`setup_fee` am Katalogeintrag, statamic-offers
-        // O2) trägt keinen Anteil: ein Gutschein gilt dem Angebot, nicht der
-        // Gebühr, die es einrichtet.
-        $werte = array_map(
-            fn (array $l) => ($l['setup_fee'] ?? false) === true
-                ? 0
-                : max(0, (int) $l['amount_cent']) * max(0, (int) $l['quantity']),
-            $lines,
-        );
+        $werte = array_map(self::eligibleValue(...), $lines);
 
         $summe = array_sum($werte);
 
@@ -93,6 +85,16 @@ final class DiscountSplit
         }
 
         return $anteile;
+    }
+
+    /** @param array{amount_cent: int, quantity: int, setup_fee?: bool, price_bound?: bool} $line */
+    public static function eligibleValue(array $line): int
+    {
+        if (($line['setup_fee'] ?? false) === true || ($line['price_bound'] ?? false) === true) {
+            return 0;
+        }
+
+        return max(0, $line['amount_cent']) * max(0, $line['quantity']);
     }
 
     private static function share(int $value, int $discount, int $total): int

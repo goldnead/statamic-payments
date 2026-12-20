@@ -36,11 +36,13 @@ class Abandonment
      */
     public function sweep(?Carbon $jetzt = null): int
     {
+        $jetzt ??= Carbon::now();
+        Stock::sweep($jetzt);
+
         if (! $this->enabled()) {
             return 0;
         }
 
-        $jetzt ??= Carbon::now();
         $grenze = $jetzt->copy()->subMinutes($this->afterMinutes());
 
         $gezaehlt = 0;

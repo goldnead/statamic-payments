@@ -13,6 +13,7 @@ use Goldnead\StatamicPayments\Events\SubscriptionStarted;
 use Goldnead\StatamicPayments\Events\SubscriptionStartFailed;
 use Goldnead\StatamicPayments\Models\Cancellation;
 use Goldnead\StatamicPayments\Models\Payment;
+use Goldnead\StatamicPayments\Models\PaymentItem;
 use Goldnead\StatamicPayments\Models\Subscription;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
@@ -416,6 +417,7 @@ class Subscriptions
             code: 'trial',
             amountCent: $full - $plan['trial_amount_cent'],
             label: __('statamic-payments::messages.trial_discount', ['days' => $plan['trial_days']]),
+            trial: true,
         );
     }
 
@@ -685,6 +687,11 @@ class Subscriptions
             return null;
         }
 
+        $primary = $payment->items->firstWhere('kind', PaymentItem::KIND_PRIMARY);
+        if (($primary?->meta['price_bound'] ?? false) === true) {
+            return null;
+        }
+
         return ['coupon' => $terms + [
             'current_discount_cent' => self::recurringDiscount($terms, 2, $amountCent, $currency),
         ]];
@@ -708,7 +715,7 @@ class Subscriptions
         }
 
         try {
-            return max(0, (int) $offers::recurringDiscountCent($terms, $n, $amountCent, $currency));
+            return max(0, min($amountCent, (int) $offers::recurringDiscountCent($terms, $n, $amountCent, $currency)));
         } catch (Throwable $e) {
             Log::warning('statamic-payments: statamic-offers would not say what a coupon takes off a later charge; the full price applies.', [
                 'code' => $terms['code'] ?? null,

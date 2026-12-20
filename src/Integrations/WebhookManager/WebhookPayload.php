@@ -8,6 +8,7 @@ use Goldnead\StatamicPayments\Events\PaymentChargedBack;
 use Goldnead\StatamicPayments\Events\PaymentFailed;
 use Goldnead\StatamicPayments\Events\PaymentPaid;
 use Goldnead\StatamicPayments\Events\PaymentRefunded;
+use Goldnead\StatamicPayments\Events\StockUnavailableAfterPayment;
 use Goldnead\StatamicPayments\Events\SubscriptionAttemptFailed;
 use Goldnead\StatamicPayments\Events\SubscriptionCancelled;
 use Goldnead\StatamicPayments\Events\SubscriptionCardExpired;
@@ -72,6 +73,7 @@ final class WebhookPayload
      */
     public const MOMENTS = [
         'paid' => PaymentPaid::class,
+        'stock_unavailable' => StockUnavailableAfterPayment::class,
         'failed' => PaymentFailed::class,
         'refunded' => PaymentRefunded::class,
         'charged_back' => PaymentChargedBack::class,
@@ -172,7 +174,7 @@ final class WebhookPayload
         $pay = fn (Payment $p): string => 'payment:'.$p->getKey();
 
         return match (true) {
-            $event instanceof PaymentPaid => [$pay($event->payment), $event->payment->paid_at ?? 'paid'],
+            $event instanceof StockUnavailableAfterPayment, $event instanceof PaymentPaid => [$pay($event->payment), $event->payment->paid_at ?? 'paid'],
             $event instanceof PaymentFailed => [$pay($event->payment), $event->payment->updated_at ?? $event->payment->status],
             // Cumulative after this refund: two partial refunds of the same
             // size are two moments, the same refund told twice is one.
@@ -437,6 +439,7 @@ final class WebhookPayload
             $event instanceof SubscriptionEnded => [
                 'subscription' => self::subscription($event->subscription),
             ],
+            $event instanceof StockUnavailableAfterPayment,
             $event instanceof PaymentPaid,
             $event instanceof PaymentFailed,
             $event instanceof CheckoutAbandoned => [
@@ -466,6 +469,7 @@ final class WebhookPayload
             // this addon's bookkeeping, and nobody can look it up anywhere.
             'provider_id' => $providerId === '' || Payment::isPlaceholderProviderId($providerId) ? null : $providerId,
             'status' => $payment->status,
+            'stock_status' => $payment->stock_status,
             'product' => $payment->product,
             'amount_cent' => (int) $payment->amount_cent,
             'currency' => $payment->currency,

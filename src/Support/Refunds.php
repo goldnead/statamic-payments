@@ -62,7 +62,7 @@ class Refunds
 
             if ($amount > 0) {
                 RefundReversed::dispatch($fresh, $refund['id'], $amount,
-                    $booking->lines ? json_decode($booking->lines, true, flags: JSON_THROW_ON_ERROR) : null);
+                    $booking->lines ? json_decode($booking->lines, true, flags: JSON_THROW_ON_ERROR) : null, $booking->id);
             }
         });
     }
@@ -157,7 +157,9 @@ class Refunds
             if ($reserved || $reference === null) {
                 $updated = $fresh->refresh();
                 if ($booked > 0) {
-                    PaymentRefunded::dispatch($updated, $booked, $updated->refunded_cent >= $updated->amount_cent, $lines);
+                    PaymentRefunded::dispatch($updated, $booked, $updated->refunded_cent >= $updated->amount_cent, $lines,
+                        $reference === null ? null : DB::table('payment_refunds')->where('payment_id', $payment->id)
+                            ->where('reference', mb_substr($reference, 0, 191))->value('id'));
                 }
             }
 
@@ -185,7 +187,7 @@ class Refunds
                 }
                 $amount = (int) ($row->booked_cent ?? $row->amount_cent);
                 PaymentRefunded::dispatch($fresh, $amount, $fresh->refunded_cent >= $fresh->amount_cent,
-                    $row->lines ? json_decode($row->lines, true, flags: JSON_THROW_ON_ERROR) : null);
+                    $row->lines ? json_decode($row->lines, true, flags: JSON_THROW_ON_ERROR) : null, $row->id);
             });
         } catch (Throwable $e) {
             if ($amount > 0) {

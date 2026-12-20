@@ -22,6 +22,7 @@ use LogicException;
  * @property int $amount_cent
  * @property string $currency
  * @property string $status
+ * @property string|null $stock_status
  * @property string|null $email
  * @property string|null $name
  * @property Carbon|null $consent_at

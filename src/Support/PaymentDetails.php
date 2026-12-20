@@ -149,6 +149,8 @@ final class PaymentDetails
      * einem Listener, zu welchem Abo eine Zyklus-Zahlung gehört.
      */
     public const RESERVED_META = [
+        'stock_unavailable',
+        'stock_event_pending',
         'shipping_address',
         'subscription_intent',
         'subscription_start_failed_at',

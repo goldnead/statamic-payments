@@ -252,7 +252,9 @@ class CpScreenTest extends TestCase
         $this->assertNotNull($payment->fresh()->refunded_at);
         $this->assertSame(['re_cd'], $payment->fresh()->meta['refunds']);
         $this->assertSame([$item->id], array_keys($allocation->available($payment->fresh())));
-        Event::assertDispatched(RefundReversed::class, fn ($event) => $event->amountCent === 1600 && $event->lines === $lines);
+        $id = DB::table('payment_refunds')->where('reference', 're_shirt')->value('id');
+        Event::assertDispatched(PaymentRefunded::class, fn ($event) => $event->refundId === $id && $event->lines === $lines);
+        Event::assertDispatched(RefundReversed::class, fn ($event) => $event->refundId === $id && $event->amountCent === 1600 && $event->lines === $lines);
     }
 
     #[Test]
@@ -337,7 +339,8 @@ class CpScreenTest extends TestCase
         $item = $payment->items()->create(['product' => 'cd', 'name' => 'CD', 'amount_cent' => 300]);
         DB::table('payment_refund_requests')->insert(['payment_id' => $payment->id, 'token' => (string) Str::uuid(), 'reference' => 're_atomic', 'created_at' => now(), 'amount_cent' => 300, 'lines' => json_encode([['payment_item_id' => $item->id, 'quantity' => 1, 'amount_cent' => 300]])]);
         $fail = true;
-        Event::listen(PaymentRefunded::class, function () use (&$fail) {
+        Event::listen(PaymentRefunded::class, function (PaymentRefunded $event) use (&$fail) {
+            $this->assertSame(DB::table('payment_refunds')->where('reference', 're_atomic')->value('id'), $event->refundId);
             $this->assertDatabaseCount('payment_refund_requests', 0);
             if ($fail) {
                 throw new \RuntimeException('retry');

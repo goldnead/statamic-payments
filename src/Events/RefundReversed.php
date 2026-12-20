@@ -14,5 +14,6 @@ class RefundReversed
         public readonly string $reference,
         public readonly int $amountCent,
         public readonly ?array $lines = null,
+        public readonly ?int $refundId = null,
     ) {}
 }

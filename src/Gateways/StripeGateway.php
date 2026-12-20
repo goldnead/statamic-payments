@@ -127,11 +127,27 @@ class StripeGateway implements ListsSubscriptions, PausesSubscriptions, ReadsCar
             $form['customer'] = $payload['customerId'];
         }
 
+        if (is_array($shipping = $payload['shippingAddress'] ?? null)) {
+            $form['payment_intent_data']['shipping'] = [
+                'name' => implode(', ', array_filter([
+                    $shipping['organizationName'] ?? null,
+                    trim(($shipping['givenName'] ?? '').' '.($shipping['familyName'] ?? '')),
+                ])),
+                'address' => array_filter([
+                    'line1' => $shipping['streetAndNumber'],
+                    'line2' => $shipping['streetAdditional'] ?? null,
+                    'postal_code' => $shipping['postalCode'],
+                    'city' => $shipping['city'],
+                    'country' => $shipping['country'],
+                ], 'is_string'),
+            ];
+        }
+
         // The mandate, in Stripe's vocabulary. `sequenceType: first` is what
         // this package says when the buyer agreed to be charged again; Stripe
         // calls it keeping the payment method for later use off-session.
         if (($payload['sequenceType'] ?? null) === 'first') {
-            $form['payment_intent_data'] = ['setup_future_usage' => 'off_session'];
+            $form['payment_intent_data']['setup_future_usage'] = 'off_session';
         }
 
         $session = $this->post('/v1/checkout/sessions', $form);

@@ -22,6 +22,12 @@
                         <td class="num">{{ \Goldnead\StatamicPayments\Portal\Display::money($line->lineTotalCent(), $payment->currency) }}</td>
                     </tr>
                 @endforeach
+                @if ($payment->discount_cent > 0)
+                    <tr>
+                        <td>{{ __('statamic-payments::portal.order_discount') }}</td>
+                        <td class="num">{{ \Goldnead\StatamicPayments\Portal\Display::money(-$payment->discount_cent, $payment->currency) }}</td>
+                    </tr>
+                @endif
                 <tr class="total">
                     <td>{{ \Goldnead\StatamicPayments\Support\Anrede::trans('statamic-payments::portal.order_total') }}</td>
                     <td class="num">{{ \Goldnead\StatamicPayments\Portal\Display::money((int) $payment->amount_cent, $payment->currency) }}</td>
@@ -44,6 +50,15 @@
             <p class="hint">{{ \Goldnead\StatamicPayments\Support\Anrede::trans('statamic-payments::portal.order_invoice_none') }}</p>
         @endif
     </div>
+
+    @foreach (['detail_field_address' => $payment->meta['address'] ?? null, 'detail_field_shipping_address' => \Goldnead\StatamicPayments\Support\PaymentDetails::shippingText($payment)] as $label => $address)
+        @if (is_string($address) && $address !== '')
+            <div class="block">
+                <h2>{{ __('statamic-payments::messages.'.$label) }}</h2>
+                <p>{!! nl2br(e($address)) !!}</p>
+            </div>
+        @endif
+    @endforeach
 
     <div class="foot">
         <a href="{{ route('statamic-payments.portal.show') }}">{{ \Goldnead\StatamicPayments\Support\Anrede::trans('statamic-payments::portal.order_back') }}</a>

@@ -62,6 +62,7 @@ const buyerRows = computed(() => [
     { label: t('detail_field_name'), value: p.value.buyer.name },
     { label: t('detail_field_country'), value: p.value.buyer.country ? `${p.value.buyer.country}${p.value.buyer.country_source ? ` (${p.value.buyer.country_source})` : ''}` : null },
     { label: t('detail_field_address'), value: p.value.buyer.address, multiline: true },
+    ...(p.value.buyer.shipping_address ? [{ label: t('detail_field_shipping_address'), value: p.value.buyer.shipping_address, multiline: true }] : []),
     { label: t('detail_field_vat_id'), value: p.value.buyer.vat_id, mono: true },
     { label: t('detail_field_customer_reference'), value: p.value.buyer.customer_reference, mono: true },
 ]);

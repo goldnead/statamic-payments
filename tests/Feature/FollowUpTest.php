@@ -96,6 +96,22 @@ class FollowUpTest extends TestCase
     }
 
     #[Test]
+    public function physical_upsell_requires_a_new_checkout_even_with_a_mandate(): void
+    {
+        config(['statamic-payments.products.begleit-cd.type' => 'physical']);
+        $original = $this->paidPayment();
+        $this->gateway->mandates[] = 'cst_maria';
+        $follow = app(FollowUp::class);
+        config(['statamic-payments.products.paket' => ['amount_cent' => 500, 'products' => ['begleit-cd']]]);
+        $this->assertNull($follow->accept($original, 'paket'));
+        $this->assertSame(__('statamic-payments::checkout.refused_physical_follow_up'), $follow->refusal());
+        $this->assertNull($follow->accept($original, 'begleit-cd'));
+        $this->assertSame(__('statamic-payments::checkout.refused_physical_follow_up'), $follow->refusal());
+        $this->assertSame(1, Payment::count());
+        $this->assertSame(0, $this->gateway->charged);
+    }
+
+    #[Test]
     public function without_a_coupon_the_upsell_costs_what_it_did(): void
     {
         $original = $this->paidPayment();

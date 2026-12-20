@@ -10,6 +10,7 @@ use Goldnead\StatamicPayments\Events\SubscriptionStartFailed;
 use Goldnead\StatamicPayments\Models\Payment;
 use Goldnead\StatamicPayments\Models\Subscription;
 use Goldnead\StatamicPayments\Support\Checkout;
+use Goldnead\StatamicPayments\Support\Shipping;
 use Goldnead\StatamicPayments\Support\Subscriptions;
 use Goldnead\StatamicPayments\Tests\TestCase;
 use Illuminate\Support\Facades\Event;
@@ -80,6 +81,49 @@ class SubscriptionTest extends TestCase
         $this->postJson(route('statamic-payments.webhook'), ['id' => $result->payment->provider_id]);
 
         return $result->payment->fresh();
+    }
+
+    #[Test]
+    public function resumed_instalments_require_a_mandate_and_the_original_schedule(): void
+    {
+        $original = $this->subs()->start('ratenzahlung', ['email' => 'k@example.com'])->payment;
+        config(['statamic-payments.follow_up.collect_mandate' => false]);
+        $this->assertNull(app(Checkout::class)->resume($original));
+        config(['statamic-payments.follow_up.collect_mandate' => true, 'statamic-payments.products.ratenzahlung.times' => 6]);
+        $this->assertNull(app(Checkout::class)->resume($original));
+        $this->assertSame(1, Payment::count());
+        $this->assertSame(1, $this->gateway->created);
+    }
+
+    #[Test]
+    public function subscriptions_forward_shipping_for_physical_products_and_bumps(): void
+    {
+        config([
+            'statamic-payments.products.mitgliedschaft.type' => 'physical',
+            'statamic-payments.products.einmalig.type' => 'physical',
+        ]);
+        $address = ['name' => 'Kim Grau', 'line1' => 'Tor 2', 'postal_code' => '10115', 'city' => 'Berlin', 'country' => 'DE'];
+        foreach (['mitgliedschaft', ['ratenzahlung', 'einmalig']] as $basket) {
+            $payment = $this->subs()->start($basket, ['email' => 'k@example.com'],
+                details: ['shipping_address' => $address], shipping: new Shipping('post', 'Brief', 250))->payment;
+            $this->assertSame($address, $payment->meta['shipping_address']);
+            $this->assertSame(250, $payment->items->sole('kind', 'shipping')->amount_cent);
+            $this->assertSame('1 month', $payment->meta['subscription_intent']['interval']);
+            $this->assertSame('Tor 2', $this->gateway->lastPayload['shippingAddress']['streetAndNumber']);
+        }
+    }
+
+    #[Test]
+    public function resumed_instalments_create_the_remaining_charges_after_payment(): void
+    {
+        $original = $this->subs()->start('ratenzahlung', ['email' => 'k@example.com', 'name' => 'Kim'])->payment;
+        $payment = app(Checkout::class)->resume($original)->payment;
+        $this->assertNotSame($original->id, $payment->id);
+        $this->assertSame($original->meta['subscription_intent'], $payment->meta['subscription_intent']);
+        $this->gateway->markPaid($payment->provider_id);
+        $this->postJson(route('statamic-payments.webhook'), ['id' => $payment->provider_id]);
+        $this->assertSame(2, Subscription::sole()->times);
+        $this->assertSame(2, $this->gateway->lastSubscriptionPayload['times']);
     }
 
     #[Test]

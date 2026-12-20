@@ -14,6 +14,7 @@ use Goldnead\StatamicPayments\Models\Withdrawal;
 use Goldnead\StatamicPayments\Support\BuyerSubject;
 use Goldnead\StatamicPayments\Support\Invoices;
 use Goldnead\StatamicPayments\Support\Money;
+use Goldnead\StatamicPayments\Support\PaymentDetails;
 use Illuminate\Http\Resources\Json\JsonResource;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
@@ -96,6 +97,7 @@ class PaymentDetail extends JsonResource
                 'country' => $payment->country,
                 'country_source' => $payment->country_source,
                 'address' => self::string($meta['address'] ?? null),
+                'shipping_address' => PaymentDetails::shippingText($payment),
                 'vat_id' => self::string($meta['vat_id'] ?? null),
                 'customer_reference' => $payment->customer_reference,
             ],

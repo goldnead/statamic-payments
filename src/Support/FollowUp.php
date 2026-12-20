@@ -31,6 +31,13 @@ use Throwable;
  */
 class FollowUp
 {
+    private ?string $refusal = null;
+
+    public function refusal(): ?string
+    {
+        return $this->refusal;
+    }
+
     public function __construct(protected PaymentGateway $gateway) {}
 
     /** Whether this site can charge a returning buyer at all. */
@@ -147,6 +154,8 @@ class FollowUp
      */
     public function accept(Payment $original, string $productHandle, array $context = [], array|PaymentDetails $details = [], ?string $buyerEmail = null, ?Discount $discount = null): ?Payment
     {
+        $this->refusal = null;
+
         // **No `CheckoutGuard` on this path, on purpose** (decision 23.09.2026,
         // funnels 6167932). A one-click upsell charges a card that a paid order
         // already put on file, for the buyer of that order: there is no card
@@ -177,6 +186,12 @@ class FollowUp
         $product = app(Catalogue::class)->find($productHandle);
 
         if (! $product) {
+            return null;
+        }
+
+        if (($product['type'] ?? null) === 'physical') {
+            $this->refusal = CheckoutGuard::message('physical_follow_up');
+
             return null;
         }
 

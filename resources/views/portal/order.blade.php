@@ -45,6 +45,15 @@
         @endif
     </div>
 
+    @foreach (['detail_field_address' => $payment->meta['address'] ?? null, 'detail_field_shipping_address' => \Goldnead\StatamicPayments\Support\PaymentDetails::shippingText($payment)] as $label => $address)
+        @if (is_string($address) && $address !== '')
+            <div class="block">
+                <h2>{{ __('statamic-payments::messages.'.$label) }}</h2>
+                <p>{!! nl2br(e($address)) !!}</p>
+            </div>
+        @endif
+    @endforeach
+
     <div class="foot">
         <a href="{{ route('statamic-payments.portal.show') }}">{{ \Goldnead\StatamicPayments\Support\Anrede::trans('statamic-payments::portal.order_back') }}</a>
     </div>

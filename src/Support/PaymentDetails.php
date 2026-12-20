@@ -69,7 +69,7 @@ final class PaymentDetails
 {
     /** Was ein Aufrufer setzen darf. */
     public const ALLOWED = [
-        'meta', 'country', 'country_source',
+        'meta', 'country', 'country_source', 'shipping_address',
         'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content',
         'referrer', 'landing_page',
         'consent_at', 'consent_text',
@@ -107,6 +107,30 @@ final class PaymentDetails
         'landing_page' => 1024,
     ];
 
+    // ISO 3166-1 alpha-2, generated from iso-codes iso_3166-1.json.
+    private const SHIPPING_COUNTRIES = [
+        'AD', 'AE', 'AF', 'AG', 'AI', 'AL', 'AM', 'AO', 'AQ', 'AR', 'AS', 'AT', 'AU',
+        'AW', 'AX', 'AZ', 'BA', 'BB', 'BD', 'BE', 'BF', 'BG', 'BH', 'BI', 'BJ', 'BL',
+        'BM', 'BN', 'BO', 'BQ', 'BR', 'BS', 'BT', 'BV', 'BW', 'BY', 'BZ', 'CA', 'CC',
+        'CD', 'CF', 'CG', 'CH', 'CI', 'CK', 'CL', 'CM', 'CN', 'CO', 'CR', 'CU', 'CV',
+        'CW', 'CX', 'CY', 'CZ', 'DE', 'DJ', 'DK', 'DM', 'DO', 'DZ', 'EC', 'EE', 'EG',
+        'EH', 'ER', 'ES', 'ET', 'FI', 'FJ', 'FK', 'FM', 'FO', 'FR', 'GA', 'GB', 'GD',
+        'GE', 'GF', 'GG', 'GH', 'GI', 'GL', 'GM', 'GN', 'GP', 'GQ', 'GR', 'GS', 'GT',
+        'GU', 'GW', 'GY', 'HK', 'HM', 'HN', 'HR', 'HT', 'HU', 'ID', 'IE', 'IL', 'IM',
+        'IN', 'IO', 'IQ', 'IR', 'IS', 'IT', 'JE', 'JM', 'JO', 'JP', 'KE', 'KG', 'KH',
+        'KI', 'KM', 'KN', 'KP', 'KR', 'KW', 'KY', 'KZ', 'LA', 'LB', 'LC', 'LI', 'LK',
+        'LR', 'LS', 'LT', 'LU', 'LV', 'LY', 'MA', 'MC', 'MD', 'ME', 'MF', 'MG', 'MH',
+        'MK', 'ML', 'MM', 'MN', 'MO', 'MP', 'MQ', 'MR', 'MS', 'MT', 'MU', 'MV', 'MW',
+        'MX', 'MY', 'MZ', 'NA', 'NC', 'NE', 'NF', 'NG', 'NI', 'NL', 'NO', 'NP', 'NR',
+        'NU', 'NZ', 'OM', 'PA', 'PE', 'PF', 'PG', 'PH', 'PK', 'PL', 'PM', 'PN', 'PR',
+        'PS', 'PT', 'PW', 'PY', 'QA', 'RE', 'RO', 'RS', 'RU', 'RW', 'SA', 'SB', 'SC',
+        'SD', 'SE', 'SG', 'SH', 'SI', 'SJ', 'SK', 'SL', 'SM', 'SN', 'SO', 'SR', 'SS',
+        'ST', 'SV', 'SX', 'SY', 'SZ', 'TC', 'TD', 'TF', 'TG', 'TH', 'TJ', 'TK', 'TL',
+        'TM', 'TN', 'TO', 'TR', 'TT', 'TV', 'TW', 'TZ', 'UA', 'UG', 'UM', 'US', 'UY',
+        'UZ', 'VA', 'VC', 'VE', 'VG', 'VI', 'VN', 'VU', 'WF', 'WS', 'YE', 'YT', 'ZA',
+        'ZM', 'ZW',
+    ];
+
     /** Die Felder einer Anschrift, wie statamic-teams sie schreibt. */
     private const ADDRESS_FIELDS = ['company', 'name', 'line1', 'line2', 'postal_code', 'city', 'country'];
 
@@ -125,12 +149,14 @@ final class PaymentDetails
      * einem Listener, zu welchem Abo eine Zyklus-Zahlung gehört.
      */
     public const RESERVED_META = [
+        'shipping_address',
         'subscription_intent',
         'subscription_start_failed_at',
         'subscription_start_error',
         'refunds',
         'cycle_of',
         'resumed_from',
+        'checkout_url',
         'resume_checkout_url',
         // Für wen gekauft wurde. Nur über `$details['for']`, geprüft; siehe
         // {@see PurchaseSubject}.
@@ -203,6 +229,10 @@ final class PaymentDetails
         [$consentAt, $consentText] = self::consent($details['consent_at'] ?? null, $details['consent_text'] ?? null);
 
         $meta = self::meta($details['meta'] ?? []);
+
+        if (isset($details['shipping_address'])) {
+            $meta['shipping_address'] = self::shippingAddress($details['shipping_address']);
+        }
 
         // Für wen gekauft wird, geprüft und in der Form, die das Paket führt.
         // Siehe {@see PurchaseSubject}.
@@ -503,6 +533,66 @@ final class PaymentDetails
         }
 
         return $meta;
+    }
+
+    /** @return array<string, string> */
+    private static function shippingAddress(mixed $fields): array
+    {
+        if (! is_array($fields) || array_diff_key($fields, array_flip(self::ADDRESS_FIELDS)) !== []) {
+            throw new InvalidArgumentException('statamic-payments: Invalid shipping_address fields.');
+        }
+
+        $address = [];
+        foreach ($fields as $key => $value) {
+            if ($value !== null && ! is_string($value)) {
+                throw new InvalidArgumentException("statamic-payments: Invalid shipping_address.$key.");
+            }
+            if (is_string($value) && trim($value) !== '') {
+                $address[$key] = trim($value);
+            }
+        }
+
+        if (! isset($address['line1'], $address['city'], $address['postal_code'], $address['country'])
+            || (! isset($address['name']) && ! isset($address['company']))) {
+            throw new InvalidArgumentException('statamic-payments: Incomplete shipping_address.');
+        }
+
+        $address['country'] = self::country($address['country']);
+
+        if (! in_array($address['country'], self::SHIPPING_COUNTRIES, true)) {
+            throw new InvalidArgumentException('statamic-payments: Invalid shipping_address.country.');
+        }
+
+        return $address;
+    }
+
+    public function withoutShipping(): self
+    {
+        $copy = clone $this;
+        unset($copy->meta['shipping_address']);
+
+        return $copy;
+    }
+
+    /** @return array<string, string>|null */
+    public function shipping(): ?array
+    {
+        return $this->meta['shipping_address'] ?? null;
+    }
+
+    public static function shippingText(Payment $payment): ?string
+    {
+        $fields = $payment->meta['shipping_address'] ?? null;
+        if (! is_array($fields)) {
+            return null;
+        }
+
+        return implode("\n", array_filter([
+            $fields['company'] ?? null, $fields['name'] ?? null,
+            $fields['line1'] ?? null, $fields['line2'] ?? null,
+            implode(' ', array_filter([$fields['postal_code'] ?? null, $fields['city'] ?? null], 'is_string')),
+            $fields['country'] ?? null,
+        ], 'is_string'));
     }
 
     /**

@@ -245,7 +245,7 @@ class Payment extends Model
      */
     public function itemsTotalCent(): int
     {
-        return $this->items->sum(fn (PaymentItem $item) => $item->lineTotalCent());
+        return $this->items->sum(fn (PaymentItem $item) => $item->discountedTotalCent());
     }
 
     public function isPaid(): bool

@@ -192,6 +192,11 @@ class Catalogue
      */
     public function find(string $handle): ?array
     {
+        // MySQL product keys are commonly case insensitive.
+        if (str_starts_with(strtolower($handle), Shipping::PREFIX)) {
+            return null;
+        }
+
         // `configured()`, not `all()`, and that is the point of the split.
         // A handle arriving here can be anything a browser sent; walking every
         // contributor — and every table behind one — for a handle that does not
@@ -232,7 +237,8 @@ class Catalogue
         // An explicit `0` is somebody saying "this one is free" — the lead
         // magnet at the top of a funnel, the sample chapter — and refusing it
         // meant every free thing had to live outside this addon.
-        if (! is_int($amount) || $amount < 0) {
+        if (! is_int($amount) || $amount < 0
+            || str_starts_with(strtolower((string) ($product['handle'] ?? $handle)), Shipping::PREFIX)) {
             return null;
         }
 

@@ -12,6 +12,7 @@ use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
+use Mollie\Api\Exceptions\ApiException;
 use Throwable;
 
 /**
@@ -139,15 +140,7 @@ class Checkout
         // built by server-side code. A discount bigger than the basket would
         // otherwise become a negative amount, which providers reject with an
         // error the buyer sees and nobody can explain.
-        //
-        // Gemessen an dem, was ein Gutschein mindern darf: eine
-        // Einrichtungsgebühr (`setup_fee`) gehört nicht dazu, siehe
-        // {@see DiscountSplit}. Sonst stünde auf der Zahlung ein Rabatt, den
-        // keine Zeile trägt.
-        $discountable = array_sum(array_map(
-            fn (array $l) => ($l['setup_fee'] ?? false) === true ? 0 : $l['amount_cent'] * $l['quantity'],
-            $lines,
-        ));
+        $discountable = $discount?->trial ? $primary['amount_cent'] : array_sum(array_map(DiscountSplit::eligibleValue(...), $lines));
         $off = $discount?->against($discountable) ?? 0;
         // Split the discount over merchandise only, then add delivery once.
         $total = $gross - $off + ($shipping->amountCent ?? 0);
@@ -165,7 +158,7 @@ class Checkout
         if ($shipping !== null) {
             $basket = hash('sha256', json_encode([$off, array_map(fn (array $line) => [
                 $line['handle'], $line['quantity'], $line['amount_cent'], $line['currency'],
-                $line['type'] ?? null, $line['setup_fee'] ?? false,
+                $line['type'] ?? null, $line['setup_fee'] ?? false, $line['physical_handles'], $line['price_bound'],
             ], $lines)], JSON_THROW_ON_ERROR));
 
             if ($original !== null) {
@@ -176,7 +169,9 @@ class Checkout
                     return null;
                 }
 
-                if ($existing = $this->openResumeOf($original)) {
+                if (($existing = $this->openResumeOf($original))
+                    && (! Stock::required($lines) || $existing->payment->stock_status === 'held')
+                    && ($existing->payment->items->firstWhere('kind', PaymentItem::KIND_SHIPPING)?->meta['basket'] ?? null) === $basket) {
                     return $existing;
                 }
             }
@@ -188,7 +183,7 @@ class Checkout
         // The other order — provider first, row second — loses the payment
         // entirely if the process dies in between, and the buyer has by then
         // been charged.
-        $build = fn (?string $checkoutKey): Payment => DB::transaction(function () use ($checkoutKey, $lines, $primary, $total, $off, $discount, $currency, $buyer, $details, $shipping, $basket): Payment {
+        $build = fn (?string $checkoutKey): Payment => DB::transaction(function () use ($checkoutKey, $lines, $primary, $total, $off, $discount, $currency, $buyer, $details, $shipping, $basket, $original): Payment {
             $payment = Payment::create($details->onto([
                 'checkout_key' => $checkoutKey,
                 'provider' => $this->gateway->provider(),
@@ -198,7 +193,7 @@ class Checkout
                 // shows, and reading it should not mean joining a table.
                 'product' => $primary['handle'],
                 'amount_cent' => $total,
-                'discount_code' => $discount?->code,
+                'discount_code' => $off > 0 ? $discount->code : null,
                 'discount_cent' => $off ?: null,
                 'currency' => $currency,
                 // Not `open`: until the provider has answered, this is not a
@@ -222,7 +217,7 @@ class Checkout
             // liegen die Zeilen auf verschiedenen Steuersaetzen, ist aus einer
             // Zahl nicht ableitbar, welcher Teil auf welchen Satz faellt, und
             // die Rechnung wird unbestimmt statt erkennbar falsch.
-            $anteile = DiscountSplit::across($lines, $off);
+            $anteile = $discount?->trial ? [$off] : DiscountSplit::across($lines, $off);
 
             foreach ($lines as $index => $line) {
                 PaymentItem::create([
@@ -252,6 +247,8 @@ class Checkout
                     // bezahlten Stück im Katalog nicht mehr auf; der Webhook
                     // dieser Zahlung kommt danach. Siehe EntitlementsBridge.
                     'meta' => array_filter([
+                        'trial' => $index === 0 && $discount?->trial ? true : null,
+                        'price_bound' => ($line['price_bound'] ?? false) === true ? true : null,
                         'digital' => ($line['digital'] ?? false) === true,
                         'grants' => $line['grants'] ?? null,
                     ], static fn ($value) => $value !== null),
@@ -271,6 +268,8 @@ class Checkout
                 ]);
             }
 
+            Stock::hold($payment, $lines, $original);
+
             return $payment;
         });
 
@@ -283,18 +282,24 @@ class Checkout
             // Different methods can have the same price.
             $checkoutKey = hash('sha256', $checkoutKey.$basket.json_encode($shipping, JSON_THROW_ON_ERROR));
         }
-        $payment = $checkoutKey !== null ? $this->liveCheckout($checkoutKey) : null;
+        $payment = $checkoutKey !== null ? $this->liveCheckout($checkoutKey, Stock::required($lines)) : null;
         $reused = $payment !== null;
 
         if ($payment === null) {
             try {
-                $payment = $build($checkoutKey);
-            } catch (UniqueConstraintViolationException $e) {
-                // Die andere Anfrage war schneller. Ihre Zeile ist die Zahlung;
-                // ist sie inzwischen keine mehr, entsteht eine eigene ohne Schluessel.
-                $payment = $this->liveCheckout((string) $checkoutKey);
-                $reused = $payment !== null;
-                $payment ??= $build(null);
+                try {
+                    $payment = $build($checkoutKey);
+                } catch (UniqueConstraintViolationException $e) {
+                    // Die andere Anfrage war schneller. Ihre Zeile ist die Zahlung;
+                    // ist sie inzwischen keine mehr, entsteht eine eigene ohne Schluessel.
+                    $payment = $this->liveCheckout((string) $checkoutKey, Stock::required($lines));
+                    $reused = $payment !== null;
+                    $payment ??= $build(null);
+                }
+            } catch (InsufficientStock) {
+                $this->refusal = CheckoutGuard::message('stock');
+
+                return null;
             }
         }
 
@@ -411,6 +416,11 @@ class Checkout
                 return new CheckoutResult($payment->fresh() ?? $payment, $url);
             }
 
+            if (($e instanceof ApiException || $e instanceof CheckoutRejected)
+                && in_array($e->getCode(), [400, 402, 422], true)) {
+                Stock::release($payment);
+            }
+
             throw $e;
         }
 
@@ -448,8 +458,13 @@ class Checkout
         return hash('sha256', json_encode([
             $this->gateway->provider(),
             $email,
-            array_map(fn (array $l) => [(string) $l['handle'], (int) $l['quantity'], (int) $l['amount_cent']], $lines),
+            array_map(fn (array $line) => [
+                (string) $line['handle'], (int) $line['quantity'], (int) $line['amount_cent'],
+                ...($line['physical_handles'] ? [$line['physical_handles']] : []),
+                ...(($line['price_bound'] ?? false) === true ? [true] : []),
+            ], $lines),
             $discount?->code,
+            ...($discount?->trial ? ['trial'] : []),
             $total,
             $returnUrl,
             // What the hosted checkout offers is part of what is being bought.
@@ -471,7 +486,7 @@ class Checkout
      * hosted checkout is still open. Anything else lets go of the key so the
      * same basket can be bought again.
      */
-    protected function liveCheckout(string $checkoutKey): ?Payment
+    protected function liveCheckout(string $checkoutKey, bool $requiresHold = false): ?Payment
     {
         $existing = Payment::query()->where('checkout_key', $checkoutKey)->first();
 
@@ -479,7 +494,7 @@ class Checkout
             return null;
         }
 
-        $live = in_array($existing->status, [Payment::STATUS_INITIATED, Payment::STATUS_OPEN], true)
+        $live = (! $requiresHold || $existing->stock_status === 'held') && in_array($existing->status, [Payment::STATUS_INITIATED, Payment::STATUS_OPEN], true)
             && $existing->fulfilled_at === null
             && $existing->created_at !== null
             && $existing->created_at->gte(Carbon::now()->subMinutes(self::REUSE_MINUTES));
@@ -671,7 +686,8 @@ class Checkout
         }
 
         $discount = $original->discount_code !== null && (int) $original->discount_cent > 0
-            ? new Discount($original->discount_code, (int) $original->discount_cent)
+            ? new Discount($original->discount_code, (int) $original->discount_cent,
+                trial: $original->items->firstWhere('kind', PaymentItem::KIND_PRIMARY)?->meta['trial'] ?? false)
             : null;
 
         $own = ['resumed_from' => (int) $original->getKey()];
@@ -713,7 +729,8 @@ class Checkout
     protected function openResumeOf(Payment $original): ?CheckoutResult
     {
         $existing = Payment::query()
-            ->where('meta->resumed_from', (int) $original->getKey())
+            ->whereKey(Stock::descendants($original))
+            ->where(fn ($query) => $query->whereNull('stock_status')->orWhere('stock_status', 'held'))
             ->whereIn('status', [Payment::STATUS_INITIATED, Payment::STATUS_OPEN])
             ->whereNull('fulfilled_at')
             ->where('created_at', '>=', Carbon::now()->subMinutes(self::RESUME_REUSE_MINUTES))
@@ -1057,7 +1074,13 @@ class Checkout
                 return [];
             }
 
-            $lines[] = ['quantity' => $quantity, 'requires_shipping' => $this->catalogue->requiresShipping($product)] + $product;
+            $physical = $this->catalogue->physicalHandles($product);
+            $lines[] = [
+                'quantity' => $quantity,
+                'requires_shipping' => $physical !== [],
+                'physical_handles' => $physical,
+                'price_bound' => $this->catalogue->priceBound($product),
+            ] + $product;
         }
 
         // One currency per payment. A provider is handed a single amount and a

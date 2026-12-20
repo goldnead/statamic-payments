@@ -8,6 +8,7 @@
 return [
     'triggers' => [
         'paid' => 'Payments: payment received',
+        'stock_unavailable' => 'Payments: stock unavailable',
         'failed' => 'Payments: payment failed',
         'refunded' => 'Payments: payment refunded',
         'charged_back' => 'Payments: payment charged back',
@@ -31,6 +32,7 @@ return [
 
     'descriptions' => [
         'paid' => 'Once, when the provider confirms a payment as paid.',
+        'stock_unavailable' => 'Payment received after the stock hold was lost.',
         'failed' => 'When a payment is reported failed, expired or cancelled.',
         'refunded' => 'When a refund is booked against a payment, in full or in part.',
         'charged_back' => 'When the bank takes a payment back.',

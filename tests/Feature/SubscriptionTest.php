@@ -10,6 +10,7 @@ use Goldnead\StatamicPayments\Events\SubscriptionStartFailed;
 use Goldnead\StatamicPayments\Models\Payment;
 use Goldnead\StatamicPayments\Models\Subscription;
 use Goldnead\StatamicPayments\Support\Checkout;
+use Goldnead\StatamicPayments\Support\Discount;
 use Goldnead\StatamicPayments\Support\Shipping;
 use Goldnead\StatamicPayments\Support\Subscriptions;
 use Goldnead\StatamicPayments\Tests\TestCase;
@@ -81,6 +82,57 @@ class SubscriptionTest extends TestCase
         $this->postJson(route('statamic-payments.webhook'), ['id' => $result->payment->provider_id]);
 
         return $result->payment->fresh();
+    }
+
+    #[Test]
+    public function protected_trial_only_adjusts_the_primary_price(): void
+    {
+        config(['statamic-payments.products.mit-testphase.price_bound' => true]);
+        $payment = $this->subs()->start(['mit-testphase', 'einmalig'], ['email' => 'trial@example.com'])->payment;
+        foreach ([$payment, app(Checkout::class)->resume($payment)->payment] as $order) {
+            $this->assertSame(1000, $order->amount_cent);
+            $this->assertSame([1800, 0], $order->items()->orderBy('id')->pluck('discount_cent')->all());
+        }
+    }
+
+    #[Test]
+    public function setup_fee_alone_preserves_recurring_terms(): void
+    {
+        config(['statamic-payments.products.mitgliedschaft.setup_fee' => true]);
+        $payment = $this->subs()->start('mitgliedschaft', ['email' => 'k@example.com'],
+            details: ['meta' => ['coupon' => ['code' => 'SALE', 'duration' => 'forever', 'percent' => 50]]],
+            discount: new Discount('SALE', 950))->payment;
+        $this->gateway->markPaid($payment->provider_id);
+        $this->postJson(route('statamic-payments.webhook'), ['id' => $payment->provider_id]);
+        $this->assertSame('SALE', Subscription::sole()->meta['coupon']['code']);
+    }
+
+    #[Test]
+    public function unavailable_paid_order_never_starts_an_agreement(): void
+    {
+        config(['statamic-payments.products.mitgliedschaft.type' => 'physical']);
+        $payment = $this->subs()->start('mitgliedschaft', ['email' => 'k@example.com'],
+            shipping: new Shipping('pickup', 'Abholung', 0, false))->payment;
+        $payment->forceFill(['stock_status' => 'released'])->save();
+        $this->gateway->markPaid($payment->provider_id);
+        $this->postJson(route('statamic-payments.webhook'), ['id' => $payment->provider_id])->assertOk();
+        $this->assertTrue($payment->fresh()->isFulfilled());
+        $this->assertSame('unavailable', $payment->fresh()->stock_status);
+        $this->assertSame(0, Subscription::count());
+    }
+
+    #[Test]
+    public function price_bound_plan_keeps_full_price_on_first_and_later_charges(): void
+    {
+        config(['statamic-payments.products.mitgliedschaft.price_bound' => true]);
+        $payment = $this->subs()->start('mitgliedschaft', ['email' => 'k@example.com'],
+            details: ['meta' => ['coupon' => ['code' => 'SALE', 'duration' => 'forever', 'percent' => 50]]],
+            discount: new Discount('SALE', 950))->payment;
+        $this->assertNull($payment->discount_cent);
+        $this->assertSame('SALE', $payment->meta['coupon']['code']);
+        $this->gateway->markPaid($payment->provider_id);
+        $this->postJson(route('statamic-payments.webhook'), ['id' => $payment->provider_id]);
+        $this->assertNull(Subscription::sole()->meta['coupon'] ?? null);
     }
 
     #[Test]

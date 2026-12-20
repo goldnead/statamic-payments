@@ -42,6 +42,7 @@ class PruneUnpaidCheckouts extends Command
             // dass jemand es versucht hat, kann später eine Frage sein.
             ->whereIn('status', [Payment::STATUS_INITIATED, Payment::STATUS_OPEN])
             ->whereNull('fulfilled_at')
+            ->where(fn ($query) => $query->whereNull('stock_status')->orWhere('stock_status', '!=', 'held'))
             ->whereNull('paid_at')
             ->where('refunded_cent', 0)
             // Nicht unter einer laufenden Abbruch-Strecke wegräumen: eine

@@ -253,19 +253,47 @@ class Catalogue
     }
 
     /** @param  array<string, mixed>  $product */
-    public function requiresShipping(array $product): bool
+    public function priceBound(array $product): bool
     {
-        if (($product['type'] ?? null) === 'physical') {
+        if (($product['price_bound'] ?? false) === true) {
             return true;
         }
 
-        // Offers exposes the lead product's type and a flat list of bundle handles.
+        // Bundle prices have no per-component allocation.
         foreach ($product['products'] ?? [] as $handle) {
-            if (($this->find($handle)['type'] ?? null) === 'physical') {
+            if (($this->find($handle)['price_bound'] ?? false) === true) {
                 return true;
             }
         }
 
         return false;
+    }
+
+    /** @param array<string, mixed> $product */
+    public function requiresShipping(array $product): bool
+    {
+        return ($product['type'] ?? null) === 'physical' || $this->physicalHandles($product) !== [];
+    }
+
+    /**
+     * Offers expose the lead type and a flat list of actual bundle products.
+     *
+     * @param  array<string, mixed>  $product
+     * @return list<string>
+     */
+    public function physicalHandles(array $product): array
+    {
+        $handles = [];
+        foreach ($product['products'] ?? [] as $handle) {
+            if (($this->find($handle)['type'] ?? null) === 'physical') {
+                $handles[] = $handle;
+            }
+        }
+
+        if ($handles === [] && ($product['type'] ?? null) === 'physical') {
+            $handles[] = (string) ($product['product'] ?? $product['handle']);
+        }
+
+        return $handles;
     }
 }

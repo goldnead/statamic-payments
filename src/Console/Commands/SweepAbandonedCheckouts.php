@@ -2,6 +2,7 @@
 
 namespace Goldnead\StatamicPayments\Console\Commands;
 
+use Goldnead\StatamicPayments\Contracts\HoldsStock;
 use Goldnead\StatamicPayments\Support\Abandonment;
 use Illuminate\Console\Command;
 
@@ -13,7 +14,7 @@ class SweepAbandonedCheckouts extends Command
 
     public function handle(Abandonment $abandonment): int
     {
-        if (! $abandonment->enabled()) {
+        if (! $abandonment->enabled() && ! app()->bound(HoldsStock::class)) {
             $this->components->warn('Abgeschaltet. `statamic-payments.abandoned.enabled` einschalten.');
 
             return self::SUCCESS;

@@ -589,7 +589,7 @@ class Fulfilment
 
     protected function recordUnpaid(Payment $payment, RemotePayment $remote): void
     {
-        if ($payment->isFulfilled()) {
+        if ($payment->isFulfilled() || $payment->paid_at !== null) {
             // A fulfilled payment is not downgraded. `normalise()` turns every
             // status this package has not met into `open`, so without this line
             // one unfamiliar provider status would reopen a finished order —
@@ -606,6 +606,8 @@ class Fulfilment
         if (! in_array($remote->status, [Payment::STATUS_FAILED, Payment::STATUS_EXPIRED, Payment::STATUS_CANCELED], true)) {
             return;
         }
+
+        Stock::release($payment);
 
         // Same conditional-update claim as fulfilment, for the same reason: two
         // deliveries arriving together both read `open` and would both announce
@@ -654,7 +656,7 @@ class Fulfilment
             ->whereNull('fulfilled_at')
             ->update([
                 'status' => Payment::STATUS_PAID,
-                'paid_at' => now(),
+                'paid_at' => $payment->paid_at ?? now(),
                 'fulfilled_at' => now(),
                 'updated_at' => now(),
             ]);
@@ -665,6 +667,7 @@ class Fulfilment
         // without granting access or triggering the invoice listeners.
         if ($claimed === 0 && ! $payment->fulfilled_at && $payment->amount_cent > 0
             && $payment->refunded_cent >= $payment->amount_cent) {
+            Stock::release($payment);
             Payment::query()->whereKey($payment->id)->whereNull('fulfilled_at')
                 ->whereColumn('refunded_cent', '>=', 'amount_cent')
                 ->update(['status' => Payment::STATUS_PAID, 'paid_at' => $payment->paid_at ?? now()]);
@@ -705,6 +708,7 @@ class Fulfilment
             // sieht und nicht die Geschichte.
             app(Abandonment::class)->settled($payment);
 
+            Stock::commit($payment);
             PaymentPaid::dispatch($payment);
         } catch (Throwable $e) {
             // Give the claim back and let the provider try again. The
@@ -747,7 +751,11 @@ class Fulfilment
     {
         Payment::query()
             ->whereKey($payment->getKey())
-            ->update(['fulfilled_at' => null, 'updated_at' => now()]);
+            ->update([
+                'fulfilled_at' => null,
+                ...($payment->stock_status === 'held' ? ['meta->stock_commit_pending' => true] : []),
+                'updated_at' => now(),
+            ]);
     }
 
     protected function recordWhatTheProviderSaid(Payment $payment, RemotePayment $remote): Payment
@@ -939,6 +947,10 @@ class Fulfilment
     /** Der Abo-Schritt selbst. Wirft; die Aufrufer entscheiden, was das heisst. */
     protected function bringTheAgreementUpToDate(Payment $payment, RemotePayment $remote): void
     {
+        if ($payment->stock_status === 'unavailable') {
+            return;
+        }
+
         $subscriptions = app(Subscriptions::class);
 
         // A payment the provider made on its own: a cycle of a running

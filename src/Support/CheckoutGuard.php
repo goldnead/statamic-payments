@@ -196,7 +196,7 @@ class CheckoutGuard
             'blocked_email', 'blocked_domain', 'blocked_ip' => 'blocked',
             'rate_limited' => 'rate_limited',
             'captcha' => 'captcha',
-            'country' => 'country',
+            'country', 'shipping', 'shipping_address', 'physical_follow_up', 'shipping_changed' => $reason,
             default => 'blocked',
         });
     }

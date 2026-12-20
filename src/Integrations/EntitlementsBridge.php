@@ -4,6 +4,7 @@ namespace Goldnead\StatamicPayments\Integrations;
 
 use Carbon\CarbonImmutable;
 use Goldnead\StatamicPayments\Models\Payment;
+use Goldnead\StatamicPayments\Models\PaymentItem;
 use Goldnead\StatamicPayments\Models\Subscription;
 use Goldnead\StatamicPayments\Support\Catalogue;
 use Goldnead\StatamicPayments\Support\PurchaseSubject;
@@ -98,6 +99,10 @@ class EntitlementsBridge
         // and paid for is as bought as the thing they came for; granting only
         // the first would take money for the second and hand over nothing.
         foreach ($payment->items as $item) {
+            if ($item->kind === PaymentItem::KIND_SHIPPING) {
+                continue;
+            }
+
             $frozen = is_array($item->meta) && array_key_exists('grants', $item->meta)
                 ? (array) $item->meta['grants']
                 : null;
@@ -487,7 +492,7 @@ class EntitlementsBridge
         }
 
         $handles = $payment->items->isNotEmpty()
-            ? $payment->items->pluck('product')->all()
+            ? $payment->items->where('kind', '!=', PaymentItem::KIND_SHIPPING)->pluck('product')->all()
             : [$payment->product];
 
         // Nur was diese Zahlung (oder ihr Abo) vergeben hat. Siehe ownedBy().

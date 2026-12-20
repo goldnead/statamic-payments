@@ -60,9 +60,22 @@ class Checkout
      *
      * @throws \InvalidArgumentException wenn $details etwas enthält, das dem Paket gehört
      */
-    public function start(string|array $products, array $buyer = [], ?string $returnUrl = null, ?Discount $discount = null, array|PaymentDetails $details = []): ?CheckoutResult
+    public function start(string|array $products, array $buyer = [], ?string $returnUrl = null, ?Discount $discount = null, array|PaymentDetails $details = [], ?Shipping $shipping = null): ?CheckoutResult
+    {
+        return $this->begin($products, $buyer, $returnUrl, $discount, $details, $shipping);
+    }
+
+    private function begin(string|array $products, array $buyer, ?string $returnUrl, ?Discount $discount, array|PaymentDetails $details, ?Shipping $shipping, ?Payment $original = null): ?CheckoutResult
     {
         $this->refusal = null;
+
+        if ($shipping?->requiresAddress === false) {
+            if (is_array($details)) {
+                unset($details['shipping_address']);
+            } else {
+                $details = $details->withoutShipping();
+            }
+        }
 
         // Vor allem anderen, damit ein Aufrufer-Fehler folgenlos bleibt: hier
         // ist noch keine Zeile angelegt und kein Anbieter gerufen.
@@ -74,13 +87,31 @@ class Checkout
             return null;
         }
 
-        // Die Länderregel eines Angebots, ein zweites Mal (statamic-offers O3).
-        // Die Kasse des Angebots prüft sie schon; hier steht sie noch einmal,
-        // weil nicht jede Kasse die des Angebots ist.
-        if (! self::soldIn(array_map(fn (array $l) => (string) $l['handle'], $lines), $buyer['country'] ?? null)) {
-            $this->refusal = CheckoutGuard::message('country');
+        foreach ($lines as $line) {
+            if ($line['requires_shipping'] && $shipping === null) {
+                $this->refusal = CheckoutGuard::message('shipping');
+
+                return null;
+            }
+        }
+
+        if ($shipping?->requiresAddress && $details->shipping() === null) {
+            $this->refusal = CheckoutGuard::message('shipping_address');
 
             return null;
+        }
+
+        foreach ($lines as $line) {
+            $country = $buyer['country'] ?? null;
+            if ($line['requires_shipping']) {
+                $country = $details->shipping()['country'] ?? $country;
+            }
+
+            if (! self::soldIn([(string) $line['handle']], $country)) {
+                $this->refusal = CheckoutGuard::message('country');
+
+                return null;
+            }
         }
 
         // The door (P7): block list, rate limit, captcha. Before the row and
@@ -94,7 +125,15 @@ class Checkout
         }
 
         $primary = $lines[0];
-        $gross = array_sum(array_map(fn (array $l) => $l['amount_cent'] * $l['quantity'], $lines));
+        $gross = 0;
+        foreach ($lines as $line) {
+            // Even the largest storable discount cannot rescue a larger basket.
+            if ($line['amount_cent'] > Shipping::MAX_CENT
+                || 2 * Shipping::MAX_CENT - $gross < $line['amount_cent'] * $line['quantity']) {
+                throw new \InvalidArgumentException('statamic-payments: Order exceeds storage limits.');
+            }
+            $gross += $line['amount_cent'] * $line['quantity'];
+        }
 
         // Clamped here rather than trusted, even though a Discount is always
         // built by server-side code. A discount bigger than the basket would
@@ -110,7 +149,38 @@ class Checkout
             $lines,
         ));
         $off = $discount?->against($discountable) ?? 0;
-        $total = $gross - $off;
+        // Split the discount over merchandise only, then add delivery once.
+        $total = $gross - $off + ($shipping->amountCent ?? 0);
+
+        if ($total > Shipping::MAX_CENT || $off > Shipping::MAX_CENT) {
+            throw new \InvalidArgumentException('statamic-payments: Order exceeds storage limits.');
+        }
+
+        if ($this->gateway->provider() === 'stripe' && $total > 99_999_999) {
+            throw new \InvalidArgumentException('statamic-payments: Order exceeds Stripe payment limit.');
+        }
+
+        // Bind the quote to the same resolved lines that will be charged.
+        $basket = null;
+        if ($shipping !== null) {
+            $basket = hash('sha256', json_encode([$off, array_map(fn (array $line) => [
+                $line['handle'], $line['quantity'], $line['amount_cent'], $line['currency'],
+                $line['type'] ?? null, $line['setup_fee'] ?? false,
+            ], $lines)], JSON_THROW_ON_ERROR));
+
+            if ($original !== null) {
+                $quote = $original->items->firstWhere('kind', PaymentItem::KIND_SHIPPING);
+                if (($quote->meta['basket'] ?? null) !== $basket) {
+                    $this->refusal = CheckoutGuard::message('shipping_changed');
+
+                    return null;
+                }
+
+                if ($existing = $this->openResumeOf($original)) {
+                    return $existing;
+                }
+            }
+        }
 
         $currency = $primary['currency'];
 
@@ -118,7 +188,7 @@ class Checkout
         // The other order — provider first, row second — loses the payment
         // entirely if the process dies in between, and the buyer has by then
         // been charged.
-        $build = fn (?string $checkoutKey): Payment => DB::transaction(function () use ($checkoutKey, $lines, $primary, $total, $off, $discount, $currency, $buyer, $details): Payment {
+        $build = fn (?string $checkoutKey): Payment => DB::transaction(function () use ($checkoutKey, $lines, $primary, $total, $off, $discount, $currency, $buyer, $details, $shipping, $basket): Payment {
             $payment = Payment::create($details->onto([
                 'checkout_key' => $checkoutKey,
                 'provider' => $this->gateway->provider(),
@@ -188,6 +258,19 @@ class Checkout
                 ]);
             }
 
+            if ($shipping !== null) {
+                PaymentItem::create([
+                    'payment_id' => $payment->id,
+                    'product' => $shipping->product(),
+                    'name' => $shipping->label,
+                    'amount_cent' => $shipping->amountCent,
+                    'quantity' => 1,
+                    'discount_cent' => 0,
+                    'kind' => PaymentItem::KIND_SHIPPING,
+                    'meta' => ['method' => $shipping->method, 'requires_address' => $shipping->requiresAddress, 'basket' => $basket],
+                ]);
+            }
+
             return $payment;
         });
 
@@ -196,6 +279,10 @@ class Checkout
         // Zeile an, die andere findet sie. Ein eindeutiger Index statt einer
         // Sperre, weil `lockForUpdate()` unter SQLite nichts tut.
         $checkoutKey = $this->checkoutKey($lines, $buyer, $total, $discount, $returnUrl, $details);
+        if ($checkoutKey !== null && $shipping !== null) {
+            // Different methods can have the same price.
+            $checkoutKey = hash('sha256', $checkoutKey.$basket.json_encode($shipping, JSON_THROW_ON_ERROR));
+        }
         $payment = $checkoutKey !== null ? $this->liveCheckout($checkoutKey) : null;
         $reused = $payment !== null;
 
@@ -250,6 +337,20 @@ class Checkout
                 'email' => $payment->email,
             ],
         ];
+
+        if ($address = $details->shipping()) {
+            [$first, $last] = array_pad(explode(' ', $address['name'] ?? '', 2), 2, null);
+            $payload['shippingAddress'] = array_filter([
+                'givenName' => $first ?: null,
+                'familyName' => $last,
+                'organizationName' => $address['company'] ?? null,
+                'streetAndNumber' => $address['line1'],
+                'streetAdditional' => $address['line2'] ?? null,
+                'postalCode' => $address['postal_code'],
+                'city' => $address['city'],
+                'country' => $address['country'],
+            ], 'is_string');
+        }
 
         if ($webhook = $this->webhookUrl()) {
             $payload['webhookUrl'] = $webhook;
@@ -493,16 +594,29 @@ class Checkout
      */
     public function resume(Payment $original, ?string $consentText = null, ?string $returnUrl = null): ?CheckoutResult
     {
+        $this->refusal = null;
+
         if ($original->isPaid() || $original->isFulfilled() || $original->items->isEmpty()) {
             return null;
         }
 
-        if ($existing = $this->openResumeOf($original)) {
+        $intent = $original->meta['subscription_intent'] ?? null;
+        if ($intent !== null) {
+            $subscriptions = app(Subscriptions::class);
+            $plan = $subscriptions->planFor($original->product);
+            if (! $subscriptions->canStart() || ! $plan || ($intent['product'] ?? null) !== $original->product
+                || Arr::only($plan, ['interval', 'times', 'trial_days']) != Arr::except((array) $intent, ['product'])) {
+                return null;
+            }
+        }
+
+        if (! $original->items->contains('kind', PaymentItem::KIND_SHIPPING) && ($existing = $this->openResumeOf($original))) {
             return $existing;
         }
 
         $products = [];
         $offers = [];
+        $shipping = null;
 
         // Das Hauptprodukt zuerst: `lines()` macht aus der ersten Position das,
         // was der Käufer kam zu kaufen, und die Relation sortiert von sich aus
@@ -511,6 +625,15 @@ class Checkout
         $items = $original->items->sortBy(fn (PaymentItem $item) => [$item->kind === PaymentItem::KIND_PRIMARY ? 0 : 1, $item->id]);
 
         foreach ($items as $item) {
+            if ($item->isShipping()) {
+                $shipping = new Shipping(
+                    $item->meta['method'], $item->name, $item->amount_cent,
+                    $item->meta['requires_address'] ?? true,
+                );
+
+                continue;
+            }
+
             $products[$item->product] = ($products[$item->product] ?? 0) + max(1, (int) $item->quantity);
 
             if (is_string($item->getAttribute('offer')) && $item->getAttribute('offer') !== '') {
@@ -528,6 +651,7 @@ class Checkout
 
         $details = array_filter([
             'meta' => $meta,
+            'shipping_address' => $original->meta['shipping_address'] ?? null,
             'country' => $original->country_source !== 'checkout' ? $original->country : null,
             'country_source' => $original->country_source !== 'checkout' && $original->country !== null ? $original->country_source : null,
             'utm_source' => $original->utm_source,
@@ -550,12 +674,19 @@ class Checkout
             ? new Discount($original->discount_code, (int) $original->discount_cent)
             : null;
 
-        $result = $this->start(
+        $own = ['resumed_from' => (int) $original->getKey()];
+        if ($intent !== null) {
+            $own['subscription_intent'] = $intent;
+        }
+
+        $result = $this->begin(
             $products,
             $buyer,
             $returnUrl,
             $discount,
-            PaymentDetails::from($details)->withSubjectOf($original)->plus(['resumed_from' => (int) $original->getKey()]),
+            PaymentDetails::from($details)->withSubjectOf($original)->plus($own),
+            $shipping,
+            $original,
         );
 
         if ($result === null) {
@@ -591,7 +722,9 @@ class Checkout
 
         $url = is_array($existing?->meta) ? ($existing->meta['resume_checkout_url'] ?? null) : null;
 
-        if ($existing === null || ! is_string($url) || $url === '') {
+        if ($existing === null
+            || ($original->meta['subscription_intent'] ?? null) !== ($existing->meta['subscription_intent'] ?? null)
+            || ! is_string($url) || $url === '') {
             return null;
         }
 
@@ -729,7 +862,7 @@ class Checkout
             $max = $min;
         }
 
-        return $quantity >= $min && $quantity <= $max;
+        return $quantity >= $min && $quantity <= min($max, 65_535);
     }
 
     /**
@@ -924,7 +1057,7 @@ class Checkout
                 return [];
             }
 
-            $lines[] = $product + ['quantity' => $quantity];
+            $lines[] = ['quantity' => $quantity, 'requires_shipping' => $this->catalogue->requiresShipping($product)] + $product;
         }
 
         // One currency per payment. A provider is handed a single amount and a

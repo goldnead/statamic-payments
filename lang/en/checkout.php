@@ -8,5 +8,9 @@ return [
     'refused_blocked' => 'We are unable to accept this order. Please get in touch if you have questions.',
     'refused_rate_limited' => 'Too many order attempts in a short time. Please try again in a few minutes.',
     'refused_captcha' => 'Please confirm you are not a robot and submit the order again.',
+    'refused_physical_follow_up' => 'Physical products require shipping. Please start a new checkout.',
+    'refused_shipping_changed' => 'Your basket has changed. Please start a new checkout to calculate shipping.',
+    'refused_shipping' => 'Please choose a shipping method.',
+    'refused_shipping_address' => 'Please enter a shipping address.',
     'refused_country' => 'This offer is not available in your country.',
 ];

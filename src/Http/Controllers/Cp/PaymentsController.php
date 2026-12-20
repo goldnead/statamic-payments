@@ -20,6 +20,7 @@ use Statamic\Http\Controllers\CP\CpController;
 use Statamic\Http\Requests\FilteredRequest;
 use Statamic\Query\Scopes\Filters\Concerns\QueriesFilters;
 use Statamic\Statamic;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 
 /**
  * The payments screen in the Control Panel.
@@ -110,6 +111,7 @@ class PaymentsController extends CpController
                 'url' => cp_route('utilities.payments.refund', ['payPayment' => $payment->id]),
                 'items' => app(RefundLines::class)->available($payment),
                 'pending' => $requests->pending($payment),
+                'preview' => session("payments.preview.$payment->id"),
             ];
         }
 
@@ -124,16 +126,27 @@ class PaymentsController extends CpController
     {
         $payment = Payment::query()->findOrFail((int) $payPayment);
         abort_unless($requests->ownsPayment($payment), 404);
-        abort_unless($requests->enabled($payment) && ! $requests->pending($payment), 409);
-
         $data = $request->validated();
-        if (isset($data['token'])) {
-            $requests->confirm($payment, $data['token']);
 
-            return response()->noContent();
+        try {
+            abort_unless($requests->enabled($payment) && ! $requests->pending($payment), 409);
+
+            if (isset($data['token'])) {
+                $requests->confirm($payment, $data['token']);
+
+                return back()->with('success', __('statamic-payments::messages.refund_submitted'));
+            }
+
+            return back()->with("payments.preview.$payment->id", $requests->preview($payment, $data['lines']));
+        } catch (HttpExceptionInterface $e) {
+            if (! $request->header('X-Inertia') || ! in_array($e->getStatusCode(), [409, 422, 502], true)) {
+                throw $e;
+            }
+
+            return back()->withErrors(['refund' => $e->getStatusCode() === 422
+                ? __('statamic-payments::messages.refund_invalid')
+                : __('statamic-payments::messages.refund_check')]);
         }
-
-        return response()->json($requests->preview($payment, $data['lines']));
     }
 
     /**

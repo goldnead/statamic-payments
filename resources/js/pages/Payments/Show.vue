@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref, getCurrentInstance } from 'vue';
+import { computed, ref } from 'vue';
 import { toast } from '@statamic/cms/api';
 import { Head, router } from '@statamic/cms/inertia';
 // The static tables below use core's globally registered `ui-table-*` tags —
@@ -28,7 +28,6 @@ const props = defineProps({
 
 const p = computed(() => props.payment);
 
-const { $axios } = getCurrentInstance().proxy;
 const quantities = ref({});
 const preview = ref(null);
 const busy = ref(false);
@@ -36,27 +35,25 @@ const selected = computed(() => Object.entries(quantities.value)
     .filter(([, quantity]) => quantity > 0)
     .map(([id, quantity]) => ({ payment_item_id: Number(id), quantity })));
 
-async function submitRefund(confirming = false) {
+function submitRefund(confirming = false) {
     if (busy.value || confirming !== !!preview.value) return;
     busy.value = true;
-    try {
-        const { data } = await $axios.post(props.refund.url, confirming
-            ? { token: preview.value.token, confirmed: true }
-            : { lines: selected.value });
-        if (confirming) {
+    const payload = confirming
+        ? { token: preview.value.token, confirmed: true }
+        : { lines: selected.value };
+
+    router.post(props.refund.url, payload, {
+        preserveScroll: true,
+        onSuccess: ({ props }) => {
+            preview.value = confirming ? null : props.refund?.preview;
+            if (confirming) quantities.value = {};
+        },
+        onError: (errors) => {
             preview.value = null;
-            quantities.value = {};
-            toast.success(t('refund_submitted'));
-            router.reload({ only: ['payment', 'refund'] });
-        } else {
-            preview.value = data;
-        }
-    } catch (error) {
-        preview.value = null;
-        toast.error(t(error.response?.status === 422 ? 'refund_invalid' : 'refund_check'));
-    } finally {
-        busy.value = false;
-    }
+            toast.error(errors.refund || t('refund_invalid'));
+        },
+        onFinish: () => { busy.value = false; },
+    });
 }
 
 const statusColor = (status) => ({

@@ -110,10 +110,46 @@ class CpScreenTest extends TestCase
         return $this->payment(['brand_id' => 7] + $attributes);
     }
 
+    private function previewRefund(Payment $payment, array $data): array
+    {
+        $show = "/cp/utilities/payments/$payment->id";
+        $this->from($show)->post("$show/refund", $data, ['X-Inertia' => 'true'])
+            ->assertRedirect($show)->assertSessionHasNoErrors()
+            ->assertSessionHas("payments.preview.$payment->id");
+
+        return session("payments.preview.$payment->id");
+    }
+
+    private function confirmRefund(string $url, array $data): void
+    {
+        $this->post($url, $data, ['X-Inertia' => 'true'])
+            ->assertRedirect(Str::beforeLast($url, '/refund'))
+            ->assertSessionHas('success', __('statamic-payments::messages.refund_submitted'));
+    }
+
     private function emptyRefunds(): MockResponse
     {
         return MockResponse::ok(['count' => 0, '_embedded' => ['refunds' => []],
             '_links' => ['self' => ['href' => 'x', 'type' => 'application/hal+json'], 'next' => null, 'previous' => null]]);
+    }
+
+    #[Test]
+    public function inertia_shows_the_refund_preview_only_on_the_redirect(): void
+    {
+        config(['statamic-payments.stripe.key' => 'test']);
+        Http::fake();
+        $payment = $this->brandedPayment(['provider' => 'stripe', 'provider_id' => 'pi_preview']);
+        $item = $payment->items()->create(['product' => 'cd', 'name' => 'CD', 'amount_cent' => 300]);
+        $this->actingAs($this->user());
+        $quote = $this->previewRefund($payment, ['lines' => [['payment_item_id' => $item->id, 'quantity' => 1]]]);
+
+        $show = "/cp/utilities/payments/$payment->id";
+        $headers = ['X-Inertia' => 'true', 'X-Inertia-Version' => ''];
+        $this->assertSame('3.00', $quote['amount']);
+        $this->get($show, $headers)->assertOk()->assertJsonPath('props.refund.preview', $quote);
+        $this->get($show, $headers)->assertOk()->assertJsonPath('props.refund.preview', null);
+        $this->assertDatabaseCount('payment_refund_requests', 0);
+        Http::assertNothingSent();
     }
 
     #[Test]
@@ -127,8 +163,9 @@ class CpScreenTest extends TestCase
         $this->assertTrue(app(RefundRequests::class)->ownsPayment(new Payment(['brand_id' => null])));
         $item = $payment->items()->create(['product' => 'cd', 'name' => 'CD', 'amount_cent' => 300]);
         $url = "/cp/utilities/payments/$payment->id/refund";
-        $token = $this->actingAs($this->user())->postJson($url, ['lines' => [['payment_item_id' => $item->id, 'quantity' => 1]]])->assertOk()->json('token');
-        $this->postJson($url, ['token' => $token, 'confirmed' => true])->assertNoContent();
+        $this->actingAs($this->user());
+        $token = $this->previewRefund($payment, ['lines' => [['payment_item_id' => $item->id, 'quantity' => 1]]])['token'];
+        $this->confirmRefund($url, ['token' => $token, 'confirmed' => true]);
         $this->assertSame(300, $payment->fresh()->refunded_cent);
     }
 
@@ -140,7 +177,8 @@ class CpScreenTest extends TestCase
         $payment = $this->brandedPayment(['provider' => 'stripe', 'provider_id' => 'pi_external']);
         $item = $payment->items()->create(['product' => 'cd', 'name' => 'CD', 'amount_cent' => 300]);
         $url = "/cp/utilities/payments/$payment->id/refund";
-        $token = $this->actingAs($this->user())->postJson($url, ['lines' => [['payment_item_id' => $item->id, 'quantity' => 1]]])->assertOk()->json('token');
+        $this->actingAs($this->user());
+        $token = $this->previewRefund($payment, ['lines' => [['payment_item_id' => $item->id, 'quantity' => 1]]])['token'];
         $this->postJson($url, ['token' => $token, 'confirmed' => true])->assertConflict();
         Http::assertSent(fn ($request) => $request['payment_intent'] === 'pi_external');
         Http::assertNotSent(fn ($request) => $request->method() === 'POST');
@@ -160,8 +198,8 @@ class CpScreenTest extends TestCase
         DB::table('payment_refund_requests')->insert(['payment_id' => $payment->id, 'token' => (string) Str::uuid(), 'created_at' => now(), 'amount_cent' => 300, 'lines' => '[]']);
         $this->actingAs($this->user())->postJson($url, $data)->assertConflict();
         $this->travel(16)->minutes();
-        $token = $this->postJson($url, $data)->assertOk()->json('token');
-        $this->postJson($url, ['token' => $token, 'confirmed' => true])->assertNoContent();
+        $token = $this->previewRefund($payment, $data)['token'];
+        $this->confirmRefund($url, ['token' => $token, 'confirmed' => true]);
         $this->travel(16)->minutes();
         $this->postJson($url, $data)->assertConflict();
         $this->assertDatabaseHas('payment_refund_requests', ['reference' => 're_retry']);
@@ -246,7 +284,7 @@ class CpScreenTest extends TestCase
         $context->id = 8;
         $this->postJson($url, $data)->assertNotFound();
         $context->id = 7;
-        $token = $this->postJson($url, $data)->assertOk()->json('token');
+        $token = $this->previewRefund($payment, $data)['token'];
         $context->broken = true;
         $this->postJson($url, ['token' => $token, 'confirmed' => true])->assertNotFound();
     }
@@ -262,7 +300,8 @@ class CpScreenTest extends TestCase
         $payment = $this->brandedPayment(['provider' => 'mollie', 'provider_id' => 'tr_test']);
         $item = $payment->items()->create(['product' => 'cd', 'name' => 'CD', 'amount_cent' => 300]);
         $url = "/cp/utilities/payments/$payment->id/refund";
-        $token = $this->actingAs($this->user())->postJson($url, ['lines' => [['payment_item_id' => $item->id, 'quantity' => 1]]])->assertOk()->json('token');
+        $this->actingAs($this->user());
+        $token = $this->previewRefund($payment, ['lines' => [['payment_item_id' => $item->id, 'quantity' => 1]]])['token'];
         $this->postJson($url, ['token' => $token, 'confirmed' => true])->assertStatus(502);
         $this->assertDatabaseCount('payment_refund_requests', 0);
         $this->assertSame(0, $payment->fresh()->refunded_cent);
@@ -282,8 +321,8 @@ class CpScreenTest extends TestCase
         $item = $payment->items()->create(['product' => 'cd', 'name' => 'CD', 'amount_cent' => 300]);
         $url = "/cp/utilities/payments/$payment->id/refund";
         $this->actingAs($this->user());
-        foreach ([502, 204] as $status) {
-            $token = $this->postJson($url, ['lines' => [['payment_item_id' => $item->id, 'quantity' => 1]]])->assertOk()->json('token');
+        foreach ([502, 302] as $status) {
+            $token = $this->previewRefund($payment, ['lines' => [['payment_item_id' => $item->id, 'quantity' => 1]]])['token'];
             $this->postJson($url, ['token' => $token, 'confirmed' => true])->assertStatus($status);
             $this->assertDatabaseCount('payment_refund_requests', 0);
         }
@@ -351,7 +390,8 @@ class CpScreenTest extends TestCase
         $payment = $this->brandedPayment(['provider' => 'mollie', 'provider_id' => 'tr_example', 'fulfilled_at' => now()]);
         $item = $payment->items()->create(['product' => 'cd', 'name' => 'CD', 'amount_cent' => 300]);
         $url = "/cp/utilities/payments/$payment->id/refund";
-        $token = $this->actingAs($this->user())->postJson($url, ['lines' => [['payment_item_id' => $item->id, 'quantity' => 1]]])->assertOk()->json('token');
+        $this->actingAs($this->user());
+        $token = $this->previewRefund($payment, ['lines' => [['payment_item_id' => $item->id, 'quantity' => 1]]])['token'];
         $this->postJson($url, ['token' => $token, 'confirmed' => true])->assertStatus(502);
         $this->assertSame(['payments_refund' => $token], $metadata);
         $this->assertDatabaseHas('payment_refund_requests', ['token' => $token, 'reference' => null]);
@@ -377,9 +417,10 @@ class CpScreenTest extends TestCase
         $payment = $this->brandedPayment(['provider' => 'stripe', 'provider_id' => 'cs_test']);
         $item = $payment->items()->create(['product' => 'cd', 'name' => 'CD', 'amount_cent' => 500]);
         $url = "/cp/utilities/payments/$payment->id/refund";
-        $quote = $this->actingAs($this->user())->postJson($url, ['lines' => [['payment_item_id' => $item->id, 'quantity' => 1]]])->assertOk();
+        $this->actingAs($this->user());
+        $quote = $this->previewRefund($payment, ['lines' => [['payment_item_id' => $item->id, 'quantity' => 1]]]);
         Http::assertNotSent(fn ($request) => $request->method() === 'POST');
-        $token = $quote->json('token');
+        $token = $quote['token'];
         $confirm = ['token' => $token, 'confirmed' => true];
         $this->postJson($url, $confirm)->assertStatus(502);
         $this->postJson($url, $confirm)->assertConflict();
@@ -419,13 +460,14 @@ class CpScreenTest extends TestCase
         $this->actingAs(tap(User::make()->email('agent@example.com')->assignRole($role))->save());
 
         $lines = [['payment_item_id' => $cd->id, 'quantity' => 1], ['payment_item_id' => $shipping->id, 'quantity' => 1]];
-        $this->postJson($url, ['lines' => [$lines[1], $lines[1]]])->assertUnprocessable();
-        $quote = $this->postJson($url, compact('lines'))->assertOk()->assertJsonPath('amount', '11.00');
-        $token = $quote->json('token');
-        $this->postJson($url, compact('token'))->assertUnprocessable();
+        $this->post($url, ['lines' => [$lines[1], $lines[1]]], ['X-Inertia' => 'true'])->assertRedirect()->assertSessionHasErrors('lines.0.payment_item_id');
+        $quote = $this->previewRefund($payment, compact('lines'));
+        $this->assertSame('11.00', $quote['amount']);
+        $token = $quote['token'];
+        $this->post($url, compact('token'), ['X-Inertia' => 'true'])->assertRedirect()->assertSessionHasErrors('confirmed');
         Http::assertNothingSent();
         $confirm = ['token' => $token, 'confirmed' => true];
-        $this->postJson($url, $confirm)->assertNoContent();
+        $this->confirmRefund($url, $confirm);
         $this->postJson($url, $confirm)->assertConflict();
         $this->assertCount(1, Http::recorded(fn ($request) => $request->method() === 'POST'));
         Http::assertSent(fn ($request) => $request->method() === 'POST' && $request['payment_intent'] === 'pi_test' && (int) $request['amount'] === 1100 && $request->hasHeader('Idempotency-Key', $token));
@@ -437,8 +479,9 @@ class CpScreenTest extends TestCase
         Event::assertDispatchedTimes(PaymentRefunded::class, 1);
         Event::assertDispatched(PaymentRefunded::class, fn ($event) => $event->lines == $stored && $event->amountCent === 1100);
         $this->postJson($url, compact('lines'))->assertUnprocessable();
-        $last = $this->postJson($url, ['lines' => [$lines[0]]])->assertOk()->assertJsonPath('amount', '8.00');
-        $this->postJson($url, ['token' => $last->json('token'), 'confirmed' => true])->assertNoContent();
+        $last = $this->previewRefund($payment, ['lines' => [$lines[0]]]);
+        $this->assertSame('8.00', $last['amount']);
+        $this->confirmRefund($url, ['token' => $last['token'], 'confirmed' => true]);
         $this->assertSame(1900, $payment->fresh()->refunded_cent);
         Event::assertDispatched(PaymentRefunded::class, fn ($event) => $event->amountCent === 800 && $event->isFull && $event->lines[0]['amount_cent'] === 800);
     }
@@ -458,11 +501,15 @@ class CpScreenTest extends TestCase
         $payment = $this->brandedPayment(['provider' => 'mollie', 'provider_id' => 'tr_example']);
         $item = $payment->items()->create(['product' => 'cd', 'name' => 'CD', 'amount_cent' => 300]);
         $url = "/cp/utilities/payments/$payment->id/refund";
-        $quote = $this->actingAs($this->user())->postJson($url, ['lines' => [['payment_item_id' => $item->id, 'quantity' => 1]]])->assertOk();
+        $this->actingAs($this->user());
+        $quote = $this->previewRefund($payment, ['lines' => [['payment_item_id' => $item->id, 'quantity' => 1]]]);
         $client->assertSentCount(0);
-        $confirm = ['token' => $quote->json('token'), 'confirmed' => true];
-        $this->postJson($url, $confirm)->assertNoContent();
+        $confirm = ['token' => $quote['token'], 'confirmed' => true];
+        $this->confirmRefund($url, $confirm);
         $this->postJson($url, $confirm)->assertConflict();
+        $this->post($url, $confirm, ['X-Inertia' => 'true'])->assertRedirect()
+            ->assertSessionHasErrors(['refund' => __('statamic-payments::messages.refund_check')]);
+        $this->assertDatabaseCount('payment_refund_requests', 1);
         $client->assertSentCount(2);
         Event::assertNotDispatched(PaymentRefunded::class);
 

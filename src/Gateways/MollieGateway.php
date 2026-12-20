@@ -5,6 +5,8 @@ namespace Goldnead\StatamicPayments\Gateways;
 use Goldnead\StatamicPayments\Contracts\ListsSubscriptions;
 use Goldnead\StatamicPayments\Contracts\MandateGateway;
 use Goldnead\StatamicPayments\Contracts\ReadsCardExpiry;
+use Goldnead\StatamicPayments\Contracts\RefundGateway;
+use Goldnead\StatamicPayments\Contracts\RefundHistory;
 use Goldnead\StatamicPayments\Contracts\SubscriptionGateway;
 use Goldnead\StatamicPayments\Contracts\UpdatesSubscriptions;
 use Goldnead\StatamicPayments\Models\Payment;
@@ -16,6 +18,7 @@ use Goldnead\StatamicPayments\Support\RejectedKey;
 use Goldnead\StatamicPayments\Support\RemotePayment;
 use Goldnead\StatamicPayments\Support\RemoteSubscription;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Mollie\Api\Exceptions\ApiException;
 use Mollie\Api\Exceptions\NetworkRequestException;
@@ -39,7 +42,7 @@ use Throwable;
  * uninstallable on half the versions its own composer.json promises. Found by
  * installing it, not by reading it.
  */
-class MollieGateway implements ListsSubscriptions, MandateGateway, ReadsCardExpiry, SubscriptionGateway, UpdatesSubscriptions
+class MollieGateway implements ListsSubscriptions, MandateGateway, ReadsCardExpiry, RefundGateway, RefundHistory, SubscriptionGateway, UpdatesSubscriptions
 {
     public function supportsFollowUp(): bool
     {
@@ -414,6 +417,16 @@ class MollieGateway implements ListsSubscriptions, MandateGateway, ReadsCardExpi
         // Einmal gelesen, zweimal gebraucht.
         $chargedBack = $this->chargedBackCent($payment);
 
+        // A failed request can leave amountRefunded at zero.
+        $amount = $payment->amountRefunded ?? null;
+        $check = isset($amount->value) && Money::toMinorUnits((string) $amount->value, (string) ($amount->currency ?? '')) > 0;
+        $history = [];
+        if ($check || Payment::query()->where('provider', 'mollie')->where('provider_id', $payment->id)
+            ->where(fn ($q) => $q->where('refunded_cent', '>', 0)
+                ->orWhereIn('id', DB::table('payment_refund_requests')->select('payment_id')))->exists()) {
+            $history = $this->refundsFor((string) $payment->id, true);
+        }
+
         return new RemotePayment(
             providerId: (string) $payment->id,
             status: $this->normalise((string) $payment->status),
@@ -438,48 +451,19 @@ class MollieGateway implements ListsSubscriptions, MandateGateway, ReadsCardExpi
             // gegen `/payments/{id}/chargebacks` bei jeder gewoehnlichen
             // Zustellung, fuer einen Fall, den Mollie praktisch nicht kennt.
             chargebackReference: ($chargedBack ?? 0) > 0 ? (string) $payment->id : null,
-            refunds: $this->refunds($payment),
+            refunds: array_values(array_filter($history, fn ($row) => ! isset($row['failed']) && ! isset($row['pending']))),
+            failedRefunds: array_values(array_filter($history, fn ($row) => isset($row['failed']))),
         );
     }
 
-    /**
-     * Die Erstattungen dieser Zahlung, die nicht mehr zurueckzuholen sind.
-     *
-     * Mollie meldet eine Erstattung nicht als eigenes Ereignis, sondern ruft
-     * den Webhook der Zahlung auf, wenn sie `processing`, `refunded` oder
-     * `failed` wird (https://docs.mollie.com/docs/refunds). Gelesen wird die
-     * Liste `GET /v2/payments/{id}/refunds`
-     * (https://docs.mollie.com/reference/list-refunds), aber nur, wenn
-     * `amountRefunded` auf der Zahlung etwas sagt: ein Aufruf mehr bei jeder
-     * gewoehnlichen Zustellung waere Last ohne Nutzen.
-     *
-     * Gezaehlt wird nur `refunded`, der einzige endgueltige Stand. Eine
-     * Erstattung in `processing` kann laut Mollie noch `failed` werden, und
-     * eine dann schon gebuchte nimmt niemand zurueck: Zugang entzogen, Geld
-     * nie zurueck. `queued` und `pending` lassen sich noch stornieren,
-     * `failed` und `canceled` gehen nie hinaus. Der Preis: gebucht wird erst,
-     * wenn Mollie `refunded` meldet, nicht schon beim Anstoss.
-     *
-     * Ist Mollie hier nicht zu erreichen, wird das gemeldet und nicht
-     * geschluckt: eine leere Liste hiesse „nichts erstattet", der Webhook
-     * antwortete 200 und Mollie fragte nie wieder.
-     *
-     * @return list<array{id: string, amount: int}>
-     */
-    protected function refunds(mixed $payment): array
+    /** @return list<array{id:string,amount:int,token?:string,pending?:bool,failed?:bool}> */
+    public function refundsFor(string $target, bool $includeUnsettled = false): array
     {
-        $erstattet = $payment->amountRefunded ?? null;
-
-        if (! is_object($erstattet) || ! isset($erstattet->value)
-            || Money::toMinorUnits((string) $erstattet->value, (string) ($erstattet->currency ?? '')) <= 0) {
-            return [];
-        }
-
         try {
             // Blaettert selbst durch alle Seiten. Gleiche Signatur in v2.79
             // (`Endpoints\PaymentRefundEndpoint`) und v3
             // (`EndpointCollection\PaymentRefundEndpointCollection`).
-            $liste = $this->client->paymentRefunds->iteratorForId((string) $payment->id, null, 250);
+            $liste = $this->client->paymentRefunds->iteratorForId($target, null, 250);
 
             $refunds = [];
 
@@ -487,22 +471,36 @@ class MollieGateway implements ListsSubscriptions, MandateGateway, ReadsCardExpi
                 $id = $refund->id ?? null;
                 $betrag = $refund->amount ?? null;
 
-                if (! is_string($id) || $id === '' || ! is_object($betrag) || ! isset($betrag->value)
-                    || ($refund->status ?? null) !== 'refunded') {
+                if (! is_string($id) || $id === '' || ! is_object($betrag) || ! isset($betrag->value)) {
+                    if ($includeUnsettled) {
+                        throw new ProviderUnavailable('Invalid Mollie refund.');
+                    }
+
                     continue;
                 }
 
                 $cent = Money::toMinorUnits((string) $betrag->value, (string) ($betrag->currency ?? ''));
 
                 if ($cent > 0) {
-                    $refunds[] = ['id' => $id, 'amount' => $cent];
+                    $row = ['id' => $id, 'amount' => $cent];
+                    if (($refund->status ?? null) !== 'refunded') {
+                        if (! $includeUnsettled) {
+                            continue;
+                        }
+                        $row[in_array($refund->status ?? null, ['failed', 'canceled'], true) ? 'failed' : 'pending'] = true;
+                    }
+                    $metadata = (array) ($refund->metadata ?? []);
+                    if (is_string($token = $metadata['payments_refund'] ?? null)) {
+                        $row['token'] = $token;
+                    }
+                    $refunds[] = $row;
                 }
             }
 
             return $refunds;
         } catch (Throwable $e) {
             if (self::couldNotBeAsked($e)) {
-                throw new ProviderUnavailable("statamic-payments: Mollie could not be asked for the refunds of [{$payment->id}]: {$e->getMessage()}", 0, $e);
+                throw new ProviderUnavailable("statamic-payments: Mollie could not be asked for the refunds of [{$target}]: {$e->getMessage()}", 0, $e);
             }
 
             throw $e;
@@ -648,5 +646,23 @@ class MollieGateway implements ListsSubscriptions, MandateGateway, ReadsCardExpi
         return is_string($kandidat) && $kandidat !== ''
             ? mb_substr($kandidat, 0, 32)
             : null;
+    }
+
+    public function refundTarget(string $providerId): string
+    {
+        return $providerId;
+    }
+
+    public function refund(string $target, int $amountCent, string $currency, string $token): array
+    {
+        $refund = $this->client->paymentRefunds->createForId($target, [
+            'amount' => ['currency' => $currency, 'value' => Money::format($amountCent, $currency)],
+            'metadata' => ['payments_refund' => $token],
+        ]);
+        if (empty($refund->id) || ! in_array($refund->status, ['queued', 'pending', 'processing', 'refunded'], true)) {
+            throw new ProviderUnavailable('Mollie did not confirm the refund request.');
+        }
+
+        return ['reference' => $refund->id, 'completed' => $refund->status === 'refunded'];
     }
 }

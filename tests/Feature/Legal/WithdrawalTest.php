@@ -2,13 +2,18 @@
 
 namespace Goldnead\StatamicPayments\Tests\Feature\Legal;
 
+use Goldnead\StatamicPayments\Contracts\GoodsReceipt;
+use Goldnead\StatamicPayments\Events\WithdrawalConfirmed;
 use Goldnead\StatamicPayments\Facades\PaymentLog;
 use Goldnead\StatamicPayments\Legal\Links;
 use Goldnead\StatamicPayments\Legal\Mail\WithdrawalNotice;
 use Goldnead\StatamicPayments\Legal\Mail\WithdrawalReceipt;
+use Goldnead\StatamicPayments\Legal\Withdrawals;
 use Goldnead\StatamicPayments\Models\Payment;
 use Goldnead\StatamicPayments\Models\Withdrawal;
+use Goldnead\StatamicPayments\Support\Checkout;
 use Goldnead\StatamicPayments\Tests\TestCase;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Mail;
 use PHPUnit\Framework\Attributes\Test;
 use Statamic\Facades\Antlers;
@@ -66,6 +71,131 @@ class WithdrawalTest extends TestCase
             'contact' => '',
             'message' => '',
         ], $overrides);
+    }
+
+    #[Test]
+    public function checkout_preserves_goods_when_the_catalogue_changes(): void
+    {
+        config(['statamic-payments.products.cd' => ['name' => 'CD', 'amount_cent' => 900, 'digital' => false],
+            'statamic-payments.products.noten-paket.digital' => true]);
+        $payment = app(Checkout::class)->start(['noten-paket', 'cd'], ['email' => 'anna@example.de'])->payment;
+        $payment->update(['consent_at' => now(), 'paid_at' => now()->subMonth(), 'status' => Payment::STATUS_PAID]);
+        config(['statamic-payments.products.cd.digital' => true]);
+        $service = app(Withdrawals::class);
+        $row = $service->confirm($service->declare($this->input(['order_reference' => $payment->provider_id]), null));
+        $this->assertSame([true, false], $payment->items()->orderBy('id')->get()->pluck('meta.digital')->all());
+        $this->assertFalse($row->right_expired_hint);
+        $this->assertNull($service->withinPeriod($row));
+    }
+
+    #[Test]
+    public function missing_legacy_product_keeps_period_unknown(): void
+    {
+        $this->payment(['provider_id' => 'tr_abc', 'product' => 'deleted-shirt', 'paid_at' => now()->subMonth(), 'consent_at' => now()->subMonth()]);
+        $service = app(Withdrawals::class);
+        $row = $service->confirm($service->declare($this->input(), null));
+        $this->assertNull($service->withinPeriod($row));
+        $this->assertFalse($row->right_expired_hint);
+    }
+
+    #[Test]
+    public function legacy_goods_without_a_receipt_are_not_late(): void
+    {
+        config(['statamic-payments.products.noten-paket.digital' => false]);
+        $this->payment(['provider_id' => 'tr_abc', 'paid_at' => now()->subMonth()]);
+        $service = app(Withdrawals::class);
+        $row = $service->confirm($service->declare($this->input(), null));
+        $this->assertNull($service->withinPeriod($row));
+    }
+
+    #[Test]
+    public function missing_or_unavailable_receipt_keeps_the_period_unknown(): void
+    {
+        $payment = $this->payment(['provider_id' => 'tr_abc', 'paid_at' => now()->subMonth()]);
+        $payment->items()->create(['product' => 'cd', 'name' => 'CD', 'amount_cent' => 1900, 'meta' => ['digital' => false]]);
+        $receipt = new class implements GoodsReceipt
+        {
+            public bool $broken = true;
+
+            public function receivedAt(Payment $payment): ?\DateTimeInterface
+            {
+                if ($this->broken) {
+                    throw new \RuntimeException('offline');
+                }
+
+                return null;
+            }
+        };
+        $this->app->instance(GoodsReceipt::class, $receipt);
+        $service = app(Withdrawals::class);
+        $row = $service->confirm($service->declare($this->input(), null));
+        Mail::assertSent(WithdrawalNotice::class);
+        $this->assertNull($service->withinPeriod($row));
+        $receipt->broken = false;
+        $this->assertNull($service->withinPeriod($row));
+    }
+
+    #[Test]
+    public function a_failed_confirmation_listener_can_retry_without_resending_mail(): void
+    {
+        $attempts = 0;
+        $received = 0;
+        Event::listen(WithdrawalConfirmed::class, function () use (&$attempts) {
+            if (++$attempts === 1) {
+                throw new \RuntimeException('offline');
+            }
+        });
+        Event::listen(WithdrawalConfirmed::class, function () use (&$received) {
+            $received++;
+        });
+        $service = app(Withdrawals::class);
+        $row = $service->confirm($service->declare($this->input(), null));
+        $this->assertTrue($row->isConfirmed());
+        $service->confirm($row);
+        $service->confirm($row);
+        $this->assertSame(1, $received);
+        Mail::assertSent(WithdrawalReceipt::class, 1);
+        Mail::assertSent(WithdrawalNotice::class, 1);
+    }
+
+    #[Test]
+    public function confirmation_dispatches_once_with_the_match_and_suppresses_mixed_cart_hint(): void
+    {
+        Event::fake([WithdrawalConfirmed::class]);
+        $payment = $this->payment(['provider_id' => 'tr_abc', 'consent_at' => now()]);
+        foreach (['download' => true, 'cd' => false] as $product => $digital) {
+            config(["statamic-payments.products.$product" => ['amount_cent' => 950, 'digital' => $digital]]);
+            $payment->items()->create(['product' => $product, 'name' => $product, 'amount_cent' => 950]);
+        }
+
+        $service = app(Withdrawals::class);
+        $row = $service->declare($this->input(), null);
+        $confirmed = $service->confirm($row);
+        $service->confirm($row);
+
+        $this->assertFalse($confirmed->right_expired_hint);
+        Event::assertDispatchedTimes(WithdrawalConfirmed::class, 1);
+        Event::assertDispatched(WithdrawalConfirmed::class, fn ($event) => $event->withdrawal->is($row)
+            && $event->withdrawal->confirmed_at && $event->payment->is($payment));
+    }
+
+    #[Test]
+    public function receipt_date_controls_the_last_day_of_the_period(): void
+    {
+        $this->payment(['provider_id' => 'tr_abc', 'paid_at' => now()->subMonth()]);
+        $service = app(Withdrawals::class);
+        $row = $service->confirm($service->declare($this->input(), null));
+        $this->assertNull($service->withinPeriod($row));
+        $this->app->instance(GoodsReceipt::class, new class implements GoodsReceipt
+        {
+            public function receivedAt(Payment $payment): \DateTimeInterface
+            {
+                return now()->subDays(14)->startOfDay();
+            }
+        });
+        $this->assertTrue($service->withinPeriod($row));
+        $row->confirmed_at = now()->addDay();
+        $this->assertFalse($service->withinPeriod($row));
     }
 
     #[Test]
@@ -237,6 +367,7 @@ class WithdrawalTest extends TestCase
     #[Test]
     public function a_recorded_consent_on_the_match_becomes_a_hint_and_not_a_refusal(): void
     {
+        config(['statamic-payments.products.noten-paket.digital' => true]);
         $this->payment([
             'provider_id' => 'tr_digital',
             'consent_at' => now()->subDays(3),
@@ -259,6 +390,7 @@ class WithdrawalTest extends TestCase
     #[Test]
     public function a_declaration_after_the_configured_period_is_flagged_to_the_merchant_only(): void
     {
+        config(['statamic-payments.products.noten-paket.digital' => true]);
         $this->payment(['provider_id' => 'tr_alt', 'paid_at' => now()->subDays(40)]);
 
         $this->post(route('statamic-payments.withdrawal.declare'), $this->input(['order_reference' => 'tr_alt']));

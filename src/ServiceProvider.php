@@ -443,6 +443,8 @@ class ServiceProvider extends AddonServiceProvider
     {
         Permission::extend(function () {
             Permission::group('statamic-payments', __('statamic-payments::messages.permission_group'), function () {
+                Permission::register('refund payments')
+                    ->label(__('statamic-payments::messages.refund_permission'));
                 Permission::register('handle payment withdrawals')
                     ->label(__('statamic-payments::messages.permission_handle_withdrawals'));
                 Permission::register('handle payment cancellations')
@@ -549,6 +551,9 @@ class ServiceProvider extends AddonServiceProvider
                 // `Route::bind()` eines anderen Addons gilt für jede Route mit
                 // diesem Parameternamen, siehe routes/web.php. Numerisch am
                 // Router, damit „abc" eine 404 ist und keine Zahlung 0.
+                $router->post('{payPayment}/refund', [PaymentsController::class, 'refund'])
+                    ->whereNumber('payPayment')
+                    ->name('refund');
                 $router->get('{payPayment}', [PaymentsController::class, 'show'])
                     ->whereNumber('payPayment')
                     ->name('show');

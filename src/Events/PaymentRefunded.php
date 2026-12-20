@@ -20,9 +20,11 @@ class PaymentRefunded
 {
     use Dispatchable;
 
+    /** @param list<array{payment_item_id:int,quantity:int,amount_cent:int}>|null $lines */
     public function __construct(
         public readonly Payment $payment,
         public readonly int $amountCent,
         public readonly bool $isFull,
+        public readonly ?array $lines = null,
     ) {}
 }

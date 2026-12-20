@@ -2,11 +2,14 @@
 
 namespace Goldnead\StatamicPayments\Http\Controllers\Cp;
 
+use Goldnead\StatamicPayments\Http\Requests\RefundRequest;
 use Goldnead\StatamicPayments\Http\Resources\Cp\PaymentDetail;
 use Goldnead\StatamicPayments\Http\Resources\Cp\PaymentsCollection;
 use Goldnead\StatamicPayments\Models\Payment;
 use Goldnead\StatamicPayments\Support\Brands;
 use Goldnead\StatamicPayments\Support\PurchaseSubject;
+use Goldnead\StatamicPayments\Support\RefundLines;
+use Goldnead\StatamicPayments\Support\RefundRequests;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Log;
@@ -17,14 +20,10 @@ use Statamic\Http\Controllers\CP\CpController;
 use Statamic\Http\Requests\FilteredRequest;
 use Statamic\Query\Scopes\Filters\Concerns\QueriesFilters;
 use Statamic\Statamic;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 
 /**
  * The payments screen in the Control Panel.
- *
- * Read-only, and not a replacement for the provider dashboard: making a refund,
- * defending a dispute and payout detail live there and are more complete there.
- * What this screen answers is the question only the site can answer — was this
- * order fulfilled, was it disputed, and when.
  *
  * The Inertia response carries no rows. The Listing fetches them itself, which
  * is what core's own listings do; sending them along as well would query the
@@ -105,10 +104,49 @@ class PaymentsController extends CpController
         abort_if($payment === null, 404);
         abort_if($this->belongsToAnotherBrand($payment), 404);
 
+        $refund = null;
+        $requests = app(RefundRequests::class);
+        if (Gate::allows('refund payments') && $requests->ownsPayment($payment) && $requests->enabled($payment)) {
+            $refund = [
+                'url' => cp_route('utilities.payments.refund', ['payPayment' => $payment->id]),
+                'items' => app(RefundLines::class)->available($payment),
+                'pending' => $requests->pending($payment),
+                'preview' => session("payments.preview.$payment->id"),
+            ];
+        }
+
         return Inertia::render('statamic-payments::Payments/Show', [
+            'refund' => $refund,
             'payment' => (new PaymentDetail($payment))->resolve(),
             'listingUrl' => cp_route('utilities.payments'),
         ]);
+    }
+
+    public function refund(RefundRequest $request, RefundRequests $requests, string $payPayment)
+    {
+        $payment = Payment::query()->findOrFail((int) $payPayment);
+        abort_unless($requests->ownsPayment($payment), 404);
+        $data = $request->validated();
+
+        try {
+            abort_unless($requests->enabled($payment) && ! $requests->pending($payment), 409);
+
+            if (isset($data['token'])) {
+                $requests->confirm($payment, $data['token']);
+
+                return back()->with('success', __('statamic-payments::messages.refund_submitted'));
+            }
+
+            return back()->with("payments.preview.$payment->id", $requests->preview($payment, $data['lines']));
+        } catch (HttpExceptionInterface $e) {
+            if (! $request->header('X-Inertia') || ! in_array($e->getStatusCode(), [409, 422, 502], true)) {
+                throw $e;
+            }
+
+            return back()->withErrors(['refund' => $e->getStatusCode() === 422
+                ? __('statamic-payments::messages.refund_invalid')
+                : __('statamic-payments::messages.refund_check')]);
+        }
     }
 
     /**

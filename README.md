@@ -60,6 +60,8 @@ checkout.session.expired
 invoice.paid
 invoice.payment_failed
 charge.refunded
+refund.updated
+refund.failed
 charge.dispute.created
 ```
 
@@ -256,10 +258,8 @@ knows whether the buyer got anything for it. The **Filters** menu has one entry 
 case: *Paid, not fulfilled*. It survives sorting, paging and a reload, and it can be kept as a saved
 view.
 
-Read-only. *Making* a refund and *defending* a dispute belong at the provider, where the record is
-complete and where somebody with the authority to move money does it. What this screen shows is
-what happened afterwards: a refund recorded, a chargeback recorded, and whether the access went
-with it.
+The payment detail page offers a two-step refund for Stripe and Mollie to users with the
+additional permission `refund payments`. Disputes stay in the provider dashboard.
 
 Access is the `access payments utility` permission, which appears in Statamic's own permission list
 once the addon is installed.
@@ -460,11 +460,17 @@ withdrawal, one mail, one time.
 happens after confirmation, on the server, on an unambiguous hit only (address,
 case-insensitively, plus our id or the provider's id), and the result reaches
 you and not the consumer. An unmatched declaration is still a declaration and
-still acknowledged. A recorded consent under § 356 Abs. 6 on the matched
-payment is passed to you as a **hint** (`right_expired_hint`), never asserted
-to the consumer beforehand; so is a declaration arriving after
-`withdrawal.days` (default 14) from the payment. Whether the right has run is a
-question for a person with the file in front of them.
+still acknowledged. `WithdrawalConfirmed` carries `withdrawal` and the nullable `payment`.
+If a listener throws, repeating confirmation retries the event without resending the two emails.
+Listeners must tolerate redelivery. The checkout stores the digital flag on each line. The consent
+hint (`right_expired_hint`) requires every item to be marked `digital: true` in its metadata.
+For older orders without items the payment product is checked.
+
+Bind `Goldnead\StatamicPayments\Contracts\GoodsReceipt` in the container to supply the receipt date
+through `receivedAt(Payment $payment): ?DateTimeInterface`. The merchant hint counts `withdrawal.days`
+(default 14) from that date. For goods and mixed baskets a missing date leaves the period unknown.
+Digital purchases and unclassified legacy orders without items or a receipt service retain the
+fallback to `paid_at`, then `created_at`. A failing receipt service leaves the period unknown.
 
 **Put the link in the footer, on every page, labelled „Vertrag widerrufen".**
 § 356a Abs. 1 wants the button „während des Laufs der Widerrufsfrist auf der
@@ -591,14 +597,21 @@ cost a wrong price, not a payment the provider rejects.
 
 ## Refunds
 
-This addon does not *make* refunds. That happens in the provider's dashboard, where somebody with
-the authority to move money does it — a button for it behind a Control Panel permission would be a
-way to refund a customer by misclicking. What it does is take note, so everything downstream can
-react:
+CP refunds require an active brand matching the payment. Payments without a brand cannot be
+refunded in the CP. Select quantities on a paid order, review the total and confirm within ten minutes.
+The server calculates the amount from the remaining unit counts and line discounts, including
+shipping. Stripe Checkout sessions and invoices require a read during review to resolve the
+PaymentIntent or charge. Only Stripe refunds marked `succeeded` are booked. Subscribe to
+`refund.updated` and `refund.failed` to settle pending refunds or release failed requests.
+Confirmation submits one refund request. A pending request blocks further submissions for this
+payment. Check the provider before manually reconciling an uncertain or cancelled request in
+`payment_refund_requests`. Mollie bookings wait for `refunded`.
 
-```php
-app(Refunds::class)->record($payment, 3000, 're_provider_id');
-```
+`PaymentRefunded::$lines` and `payment_refunds.lines` contain the allocation as a list of
+`payment_item_id`, `quantity` and `amount_cent` values. Dashboard refunds are still recorded
+by provider reference with `lines` set to null. An unallocated amount blocks further line selection
+in the CP because the remaining quantities are unknown. To record a movement already made elsewhere,
+use `app(Refunds::class)->record($payment, 3000, 're_provider_id')`.
 
 An **amount and a time**, never a status. An order half repaid is still a paid order — the money
 moved and the thing was delivered — and a status forced to choose between "paid" and "refunded"

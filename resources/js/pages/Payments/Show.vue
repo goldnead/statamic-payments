@@ -1,14 +1,15 @@
 <script setup>
-import { computed } from 'vue';
-import { Head } from '@statamic/cms/inertia';
+import { computed, ref } from 'vue';
+import { toast } from '@statamic/cms/api';
+import { Head, router } from '@statamic/cms/inertia';
 // The static tables below use core's globally registered `ui-table-*` tags —
 // the same `Table` component, addressed the way core exposes it to templates.
-import { Header, Badge, Button, Panel, Card, DocsCallout } from '@statamic/cms/ui';
+import { Header, Badge, Button, ConfirmationModal, Input, Panel, Card, DocsCallout } from '@statamic/cms/ui';
 
 /**
  * One payment, whole.
  *
- * Read-only, like the listing. Everything here was worked out on the server
+ * The payment summary was worked out on the server
  * (`PaymentDetail`): amounts are formatted strings, dates are ISO-8601, the
  * page shows and links. Sections are panels, the way a publish form groups its
  * fields, with the money and the movement in the main column and the facts
@@ -20,11 +21,40 @@ import { Header, Badge, Button, Panel, Card, DocsCallout } from '@statamic/cms/u
  * purpose.
  */
 const props = defineProps({
+    refund: Object,
     payment: { type: Object, required: true },
     listingUrl: { type: String, required: true },
 });
 
 const p = computed(() => props.payment);
+
+const quantities = ref({});
+const preview = ref(null);
+const busy = ref(false);
+const selected = computed(() => Object.entries(quantities.value)
+    .filter(([, quantity]) => quantity > 0)
+    .map(([id, quantity]) => ({ payment_item_id: Number(id), quantity })));
+
+function submitRefund(confirming = false) {
+    if (busy.value || confirming !== !!preview.value) return;
+    busy.value = true;
+    const payload = confirming
+        ? { token: preview.value.token, confirmed: true }
+        : { lines: selected.value };
+
+    router.post(props.refund.url, payload, {
+        preserveScroll: true,
+        onSuccess: ({ props }) => {
+            preview.value = confirming ? null : props.refund?.preview;
+            if (confirming) quantities.value = {};
+        },
+        onError: (errors) => {
+            preview.value = null;
+            toast.error(errors.refund || t('refund_invalid'));
+        },
+        onFinish: () => { busy.value = false; },
+    });
+}
 
 const statusColor = (status) => ({
     paid: 'green',
@@ -401,6 +431,30 @@ const hasLinks = computed(() => {
                             </div>
                         </dl>
                         <p v-else class="text-sm text-gray-500 dark:text-gray-400">{{ t('detail_refunds_none') }}</p>
+                        <p v-if="refund?.pending" class="mt-4">{{ t('refund_pending') }}</p>
+                        <div v-else-if="refund && Object.keys(refund.items).length" class="mt-4 space-y-3">
+                            <label v-for="(item, id) in refund.items" :key="id" class="flex items-center justify-between gap-3">
+                                {{ t('refund_quantity', { name: item.name, max: item.quantity }) }}
+                                <Input v-model="quantities[id]" type="number" min="0" :max="item.quantity"
+                                    :disabled="busy || !!preview" class="w-20" />
+                            </label>
+                            <Button :disabled="busy || !selected.length" @click="submitRefund()">
+                                {{ t('refund_review') }}
+                            </Button>
+                            <ConfirmationModal
+                                v-if="preview"
+                                :open="true"
+                                :title="t('refund_review')"
+                                :body-text="t('refund_question', { amount: preview.amount + ' ' + p.currency })"
+                                :button-text="t('refund_confirm', { amount: preview.amount + ' ' + p.currency })"
+                                :cancel-text="t('refund_back')"
+                                :busy="busy"
+                                danger
+                                @cancel="preview = null"
+                                @confirm="submitRefund(true)"
+                                @update:open="open => { if (!open && !busy) preview = null }"
+                            />
+                        </div>
                     </Card>
                 </Panel>
             </div>

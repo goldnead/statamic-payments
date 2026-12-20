@@ -5,6 +5,8 @@ namespace Goldnead\StatamicPayments\Gateways;
 use Goldnead\StatamicPayments\Contracts\ListsSubscriptions;
 use Goldnead\StatamicPayments\Contracts\PausesSubscriptions;
 use Goldnead\StatamicPayments\Contracts\ReadsCardExpiry;
+use Goldnead\StatamicPayments\Contracts\RefundGateway;
+use Goldnead\StatamicPayments\Contracts\RefundHistory;
 use Goldnead\StatamicPayments\Contracts\SubscriptionGateway;
 use Goldnead\StatamicPayments\Contracts\UpdatesSubscriptions;
 use Goldnead\StatamicPayments\Models\Payment;
@@ -12,6 +14,7 @@ use Goldnead\StatamicPayments\Models\Subscription;
 use Goldnead\StatamicPayments\Support\CheckoutSession;
 use Goldnead\StatamicPayments\Support\Money;
 use Goldnead\StatamicPayments\Support\ProviderUnavailable;
+use Goldnead\StatamicPayments\Support\RefundRejected;
 use Goldnead\StatamicPayments\Support\RejectedKey;
 use Goldnead\StatamicPayments\Support\RemotePayment;
 use Goldnead\StatamicPayments\Support\RemoteSubscription;
@@ -50,7 +53,7 @@ use RuntimeException;
  * **Which payment methods appear is the Stripe account's business**, exactly as
  * it is Mollie's. No method picker, no wallet buttons, nothing set here.
  */
-class StripeGateway implements ListsSubscriptions, PausesSubscriptions, ReadsCardExpiry, SubscriptionGateway, UpdatesSubscriptions
+class StripeGateway implements ListsSubscriptions, PausesSubscriptions, ReadsCardExpiry, RefundGateway, RefundHistory, SubscriptionGateway, UpdatesSubscriptions
 {
     /**
      * Pinned, so Stripe changing its default shape is a decision and not a Tuesday.
@@ -303,30 +306,52 @@ class StripeGateway implements ListsSubscriptions, PausesSubscriptions, ReadsCar
      * running total — booking that would count the first refund a second time
      * when the second one arrives.
      *
-     * @return array<int, array{id: string, amount: int}>
+     * @return list<array{id:string,amount:int,token?:string,pending?:bool,failed?:bool}>
      */
-    public function refundsFor(string $chargeId): array
+    public function refundsFor(string $chargeId, bool $includeUnsettled = false): array
     {
-        $list = $this->get('/v1/refunds', ['charge' => $chargeId, 'limit' => 100]);
-
+        $query = [str_starts_with($chargeId, 'pi_') ? 'payment_intent' : 'charge' => $chargeId, 'limit' => 100];
         $refunds = [];
-
-        foreach ((array) ($list['data'] ?? []) as $refund) {
-            if (! is_array($refund)) {
-                continue;
+        $seen = [];
+        do {
+            $list = $this->get('/v1/refunds', $query);
+            if (! is_array($list['data'] ?? null)) {
+                throw new ProviderUnavailable('Missing Stripe refund list.');
             }
+            $cursor = null;
+            foreach ($list['data'] as $refund) {
+                $id = $refund['id'] ?? null;
+                $amount = $refund['amount'] ?? null;
+                $status = $refund['status'] ?? null;
+                if (! is_string($id) || $id === '' || ! is_int($amount) || $amount <= 0) {
+                    if ($includeUnsettled) {
+                        throw new ProviderUnavailable('Invalid Stripe refund.');
+                    }
 
-            $id = $refund['id'] ?? null;
-            $amount = $refund['amount'] ?? null;
-
-            // Only a refund that actually succeeded. Stripe keeps `failed` and
-            // `canceled` ones in the same list, and booking those would show a
-            // buyer money back that never left the account.
-            if (is_string($id) && $id !== '' && is_int($amount) && $amount > 0
-                && in_array($refund['status'] ?? 'succeeded', ['succeeded', 'pending'], true)) {
-                $refunds[] = ['id' => $id, 'amount' => $amount];
+                    continue;
+                }
+                $cursor = $id;
+                $row = ['id' => $id, 'amount' => $amount];
+                if ($status !== 'succeeded') {
+                    if (! $includeUnsettled) {
+                        continue;
+                    }
+                    $row[in_array($status, ['failed', 'canceled'], true) ? 'failed' : 'pending'] = true;
+                }
+                if (is_string($token = $refund['metadata']['payments_refund'] ?? null)) {
+                    $row['token'] = $token;
+                }
+                $refunds[] = $row;
             }
-        }
+            if (empty($list['has_more'])) {
+                break;
+            }
+            if (! $cursor || isset($seen[$cursor])) {
+                throw new ProviderUnavailable('Incomplete Stripe refund list.');
+            }
+            $seen[$cursor] = true;
+            $query['starting_after'] = $cursor;
+        } while (true);
 
         return $refunds;
     }
@@ -1166,6 +1191,10 @@ class StripeGateway implements ListsSubscriptions, PausesSubscriptions, ReadsCar
             // know that id — and there is nothing to gain by asking again. A
             // 5xx or a rate limit is not an answer at all, and a webhook that
             // treated it as one would burn its only delivery during an outage.
+            if ($call === 'POST /v1/refunds' && $status >= 400 && $status < 500) {
+                throw new RefundRejected('Stripe refused the refund.', $status);
+            }
+
             if ($status >= 500 || $status === 429) {
                 throw new ProviderUnavailable("statamic-payments: Stripe could not answer [{$call}] ({$status}): {$message}");
             }
@@ -1196,5 +1225,43 @@ class StripeGateway implements ListsSubscriptions, PausesSubscriptions, ReadsCar
         }
 
         return $body;
+    }
+
+    /** @return array<string,mixed> */
+    public function fetchRefund(string $id): array
+    {
+        return $this->get('/v1/refunds/'.rawurlencode($id));
+    }
+
+    public function refundTarget(string $providerId): string
+    {
+        if (str_starts_with($providerId, 'in_')) {
+            $invoice = $this->get('/v1/invoices/'.rawurlencode($providerId));
+            $providerId = (string) ($invoice['payment_intent'] ?? $invoice['charge'] ?? '');
+        }
+        if (str_starts_with($providerId, 'cs_')) {
+            $session = $this->get('/v1/checkout/sessions/'.rawurlencode($providerId));
+            $providerId = (string) ($session['payment_intent'] ?? '');
+        }
+        if (! str_starts_with($providerId, 'pi_') && ! str_starts_with($providerId, 'ch_')) {
+            throw new ProviderUnavailable('Missing Stripe refund target.');
+        }
+
+        return $providerId;
+    }
+
+    public function refund(string $target, int $amountCent, string $currency, string $token): array
+    {
+        $refund = $this->post('/v1/refunds', [
+            str_starts_with($target, 'pi_') ? 'payment_intent' : 'charge' => $target,
+            'amount' => $amountCent,
+            'metadata' => ['payments_refund' => $token],
+        ], $token);
+
+        if (empty($refund['id']) || ! in_array($refund['status'] ?? null, ['succeeded', 'pending'], true)) {
+            throw new ProviderUnavailable('Stripe did not confirm the refund request.');
+        }
+
+        return ['reference' => $refund['id'], 'completed' => $refund['status'] === 'succeeded'];
     }
 }

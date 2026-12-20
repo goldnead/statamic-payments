@@ -29,9 +29,8 @@ use Throwable;
  *    carries a refund amount and an event type that decide what happens, so it
  *    is signed, and an unsigned body here is refused before it is parsed.
  * 2. **Stripe redelivers until it gets a 2xx.** Mollie's redelivery is harmless
- *    because fulfilment is claimed on the payment row. A second
- *    `charge.refunded` is not harmless, so the event id itself is claimed —
- *    with a unique index, not with a lookup.
+ *    because fulfilment is claimed on the payment row. Refunds have
+ *    unique movement references, so their event ids can be saved last.
  * 3. **The provider is known from the URL.** That is the whole of the gateway
  *    resolution fix at this end: a Stripe delivery is handled by the Stripe
  *    adapter, so `Fulfilment` scopes its lookups to `provider = 'stripe'` and a
@@ -72,7 +71,11 @@ class StripeWebhookController
             return response()->json(['message' => __('statamic-payments::messages.missing_payment_id')], 422);
         }
 
-        if (! $this->claim($id, $type)) {
+        // Refund movements have their own unique claims. A crash before
+        // completion must leave this delivery retryable.
+        $refund = in_array($type, ['charge.refunded', 'refund.updated', 'refund.failed'], true);
+        if ($refund ? DB::table('payment_webhook_events')->where('provider', 'stripe')->where('event_id', $id)->exists()
+            : ! $this->claim($id, $type)) {
             // Seen before. Answered exactly like a fresh one so a redelivery
             // cannot be told apart from a first delivery from outside.
             return response()->json(['received' => true]);
@@ -80,6 +83,9 @@ class StripeWebhookController
 
         try {
             $this->act($gateways, $type, $event['data']['object'] ?? null);
+            if ($refund) {
+                $this->claim($id, $type);
+            }
         } catch (ProviderUnavailable $e) {
             // Stripe could not be asked. The claim goes back and the answer is
             // 503, which is the one status that makes Stripe try again.
@@ -88,7 +94,9 @@ class StripeWebhookController
             // have: the event id stays claimed, so the delivery never returns —
             // and neither does the Resend button, which sends the same id into
             // the same claim. The buyer paid and the order sits there.
-            $this->release($id);
+            if (! $refund) {
+                $this->release($id);
+            }
 
             Log::warning('statamic-payments: Stripe could not be asked about this event; it was left for redelivery.', [
                 'event' => $id,
@@ -101,7 +109,9 @@ class StripeWebhookController
             // The claim is released, not held. Holding it would be "at most
             // once", whose failure mode is a buyer who paid and got nothing,
             // silently, for ever.
-            $this->release($id);
+            if (! $refund) {
+                $this->release($id);
+            }
 
             throw $e;
         }
@@ -203,6 +213,7 @@ class StripeWebhookController
             'payment_intent.payment_failed' => $this->fulfil($gateway, $object, $announcesFailure),
 
             'charge.refunded' => $this->refund($gateway, $object),
+            'refund.updated', 'refund.failed' => $this->refundChanged($gateway, $object),
 
             // The bank taking money back. `created` and not `closed`: a dispute
             // that has been opened has already removed the money, and waiting
@@ -339,6 +350,20 @@ class StripeWebhookController
             ->first();
     }
 
+    private function refundChanged(StripeGateway $gateway, array $object): void
+    {
+        if (! is_string($id = $object['id'] ?? null) || $id === '') {
+            return;
+        }
+        // Events can arrive out of order. Always read the current outcome.
+        $refund = $gateway->fetchRefund($id);
+        if (($refund['id'] ?? null) !== $id || ! is_string($charge = $refund['charge'] ?? null)
+            || ! is_int($amount = $refund['amount'] ?? null) || $amount <= 0) {
+            return;
+        }
+        $this->refund($gateway, ['id' => $charge, 'payment_intent' => $refund['payment_intent'] ?? null], $refund);
+    }
+
     /** Whether this provider id is one this site actually stamped on a row. */
     protected function hasRow(StripeGateway $gateway, string $providerId): bool
     {
@@ -359,7 +384,7 @@ class StripeWebhookController
      *
      * @param  array<string, mixed>  $charge
      */
-    protected function refund(StripeGateway $gateway, array $charge): void
+    protected function refund(StripeGateway $gateway, array $charge, ?array $changed = null): void
     {
         $chargeId = is_string($charge['id'] ?? null) && $charge['id'] !== '' ? $charge['id'] : null;
         $intentId = is_string($charge['payment_intent'] ?? null) && $charge['payment_intent'] !== '' ? $charge['payment_intent'] : null;
@@ -370,13 +395,8 @@ class StripeWebhookController
             return;
         }
 
-        // Dieselbe Auflösung wie beim Widerspruch, und aus demselben Grund: die
-        // Zeile einer Abo-Rate traegt die Rechnungskennung, nicht die Session
-        // und nicht den Intent. Bis hierher fand eine Erstattung auf eine Rate
-        // gar keine Zeile — und die beiden Geschwister-Behandlungen
-        // unterschiedlich zu lassen waere ein Unterschied, den niemand gewollt
-        // hat.
-        $payment = ($intentId === null ? null : $this->paymentFor($gateway, $intentId))
+        $payment = Payment::query()->where('provider', $gateway->provider())->where('provider_id', $chargeId)->first()
+            ?? ($intentId === null ? null : $this->paymentFor($gateway, $intentId))
             ?? $this->paymentForInvoice($gateway, $chargeId);
 
         if (! $payment) {
@@ -392,9 +412,24 @@ class StripeWebhookController
 
         $refunds = app(Refunds::class);
 
-        Brands::runFor($payment->brand_id, function () use ($gateway, $chargeId, $refunds, $payment) {
+        Brands::runFor($payment->brand_id, function () use ($gateway, $chargeId, $refunds, $payment, $changed) {
+            if ($changed !== null) {
+                $token = $changed['metadata']['payments_refund'] ?? null;
+                $row = ['id' => $changed['id'], 'amount' => $changed['amount']];
+                if (is_string($token)) {
+                    $row['token'] = $token;
+                }
+                if (($changed['status'] ?? null) === 'succeeded') {
+                    $refunds->fromProvider($payment, $row);
+                } elseif (in_array($changed['status'] ?? null, ['failed', 'canceled'], true)) {
+                    $refunds->releaseFailed($payment, $row);
+                }
+
+                return;
+            }
+
             foreach ($gateway->refundsFor($chargeId) as $refund) {
-                $refunds->record($payment, $refund['amount'], $refund['id']);
+                $refunds->fromProvider($payment, $refund);
             }
         });
     }

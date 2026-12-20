@@ -3,22 +3,20 @@
 namespace Goldnead\StatamicPayments\Support;
 
 use Goldnead\StatamicPayments\Events\PaymentRefunded;
+use Goldnead\StatamicPayments\Events\RefundReversed;
 use Goldnead\StatamicPayments\Models\Payment;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 use Throwable;
 
 /**
  * Recording that money went back.
  *
- * This addon does not *make* refunds — that happens in the provider's own
- * dashboard, where somebody with the authority to move money does it, and
- * putting a button for it behind a Control Panel permission would be a way to
- * refund a customer by misclicking. What it does is take note, so that
- * everything downstream can react: access withdrawn, a credit note written,
- * a report that does not count repaid money as revenue.
+ * Dashboard refunds arrive without lines. An originating CP request keeps
+ * the allocation until the provider confirms the movement.
  *
  * An amount and a time, never a status. An order half repaid is still a paid
  * order — the money moved and the thing was delivered — and a status forced to
@@ -26,6 +24,62 @@ use Throwable;
  */
 class Refunds
 {
+    /** @param array{id:string,amount:int,token?:string} $refund */
+    public function releaseFailed(Payment $payment, array $refund): void
+    {
+        DB::transaction(function () use ($payment, $refund) {
+            $fresh = Payment::query()->lockForUpdate()->findOrFail($payment->id);
+            DB::table('payment_refund_requests')->where('payment_id', $payment->id)
+                ->where('amount_cent', $refund['amount'])
+                ->where(function ($query) use ($refund) {
+                    $query->where('reference', $refund['id']);
+                    if (isset($refund['token']) && Str::isUuid($refund['token'])) {
+                        $query->orWhere(fn ($q) => $q->whereNull('reference')->where('token', $refund['token']));
+                    }
+                })->delete();
+
+            $booking = DB::table('payment_refunds')->where('payment_id', $fresh->id)
+                ->where('reference', $refund['id'])->where('amount_cent', $refund['amount'])
+                ->whereNull('reversed_at')->lockForUpdate()->first();
+            if (! $booking) {
+                return;
+            }
+
+            // Keep the unique claim so an older success cannot rebook the failure.
+            DB::table('payment_refunds')->where('id', $booking->id)
+                ->update(['reversed_at' => now(), 'event_pending' => false]);
+            $active = DB::table('payment_refunds')->where('payment_id', $fresh->id)->whereNull('reversed_at');
+            $other = (int) $active->sum(DB::raw('COALESCE(booked_cent, amount_cent)'));
+            $amount = min($booking->booked_cent ?? $booking->amount_cent, max(0, $fresh->refunded_cent - $other));
+            $meta = $this->withReferences($fresh);
+            $meta['refunds'] = array_values(array_diff($meta['refunds'], [$refund['id']]));
+            $remaining = $fresh->refunded_cent - $amount;
+            $fresh->forceFill([
+                'meta' => $meta,
+                'refunded_cent' => $remaining,
+                'refunded_at' => $remaining ? ($active->max('created_at') ?? $fresh->refunded_at) : null,
+            ])->saveQuietly();
+
+            if ($amount > 0) {
+                RefundReversed::dispatch($fresh, $refund['id'], $amount,
+                    $booking->lines ? json_decode($booking->lines, true, flags: JSON_THROW_ON_ERROR) : null);
+            }
+        });
+    }
+
+    /** @param array{id:string,amount:int,token?:string} $refund */
+    public function fromProvider(Payment $payment, array $refund): bool
+    {
+        // The webhook may beat the POST response or be the only response after a timeout.
+        if (isset($refund['token']) && Str::isUuid($refund['token'])) {
+            DB::table('payment_refund_requests')->where('payment_id', $payment->id)
+                ->where('token', $refund['token'])->whereNull('reference')
+                ->where('amount_cent', $refund['amount'])->update(['reference' => $refund['id']]);
+        }
+
+        return $this->record($payment, $refund['amount'], $refund['id']);
+    }
+
     /**
      * Note a refund against a payment.
      *
@@ -33,9 +87,10 @@ class Refunds
      * refund must not book it twice, and "the customer was refunded three
      * times" is the kind of number that ends up in an annual return.
      *
+     * @param  list<array{payment_item_id:int,quantity:int,amount_cent:int}>|null  $lines
      * @param  string|null  $reference  the provider's own id for this refund
      */
-    public function record(Payment $payment, int $amountCent, ?string $reference = null): bool
+    public function record(Payment $payment, int $amountCent, ?string $reference = null, ?array $lines = null): bool
     {
         if ($amountCent <= 0) {
             return false;
@@ -61,49 +116,83 @@ class Refunds
         // der Anspruch mit, und die erneute Zustellung bucht. Getrennt stand
         // nach einem Absturz dazwischen der Anspruch fest, die Buchung fehlte,
         // und jede weitere Meldung derselben Erstattung prallte am Anspruch ab.
-        $betrag = DB::transaction(function () use ($payment, $amountCent, $reference): ?int {
-            if ($reference !== null && ! $this->claim($payment, $amountCent, $reference)) {
-                return null;
+        $reserved = false;
+        $betrag = DB::transaction(function () use ($payment, $amountCent, $reference, $lines, &$reserved): ?int {
+            $fresh = Payment::query()->lockForUpdate()->findOrFail($payment->id);
+            if ($reference !== null) {
+                $request = DB::table('payment_refund_requests')->where('payment_id', $payment->id)
+                    ->where('reference', $reference)->lockForUpdate()->first();
+                if ($request) {
+                    $reserved = true;
+                    $lines = json_decode($request->lines, true, flags: JSON_THROW_ON_ERROR);
+                    DB::table('payment_refund_requests')->where('token', $request->token)->delete();
+                }
+                if (! $this->claim($payment, $amountCent, $reference)) {
+                    return null;
+                }
             }
 
-            return $this->book($payment, $amountCent);
+            if ($lines !== null) {
+                $allocation = app(RefundLines::class);
+                if (! $reference || (! $reserved && $allocation->quote($fresh, $lines) != $lines)
+                    || array_sum(array_column($lines, 'amount_cent')) !== $amountCent) {
+                    $allocation->invalid();
+                }
+            }
+
+            $booked = $this->book($payment, $amountCent);
+            if ($lines !== null && $booked !== $amountCent) {
+                app(RefundLines::class)->invalid();
+            }
+            if ($reference !== null) {
+                DB::table('payment_refunds')->where('payment_id', $payment->id)
+                    ->where('reference', mb_substr($reference, 0, 191))
+                    ->update([
+                        'lines' => $lines === null ? null : json_encode($lines, JSON_THROW_ON_ERROR),
+                        'booked_cent' => $booked,
+                        'event_pending' => ! $reserved && $booked > 0,
+                    ]);
+            }
+
+            if ($reserved || $reference === null) {
+                $updated = $fresh->refresh();
+                if ($booked > 0) {
+                    PaymentRefunded::dispatch($updated, $booked, $updated->refunded_cent >= $updated->amount_cent, $lines);
+                }
+            }
+
+            return $booked;
         });
 
-        if ($betrag === null) {
-            return false;
+        if (! $reserved && $reference !== null) {
+            $this->deliverPending($payment, $reference);
         }
 
-        if ($betrag <= 0) {
-            // Der Anspruch bleibt stehen. Er sagt wahrheitsgemaess, dass diese
-            // Erstattung dieser Bestellung bekannt ist — sie war nur ganz oder
-            // teilweise nicht mehr unterzubringen, weil vorne nie so viel
-            // hereinkam. Ihn wieder zu loeschen hiesse, dieselbe Meldung beim
-            // naechsten Mal erneut zu pruefen.
-            return false;
-        }
+        return $betrag > 0;
+    }
 
-        $frisch = $payment->fresh() ?? $payment;
-
+    private function deliverPending(Payment $payment, string $reference): void
+    {
+        $amount = 0;
         try {
-            PaymentRefunded::dispatch(
-                $frisch,
-                $betrag,
-                $frisch->refunded_cent >= $frisch->amount_cent,
-            );
+            DB::transaction(function () use ($payment, $reference, &$amount) {
+                $fresh = Payment::query()->lockForUpdate()->findOrFail($payment->id);
+                $query = DB::table('payment_refunds')->where('payment_id', $fresh->id)
+                    ->where('reference', mb_substr($reference, 0, 191))->where('event_pending', true);
+                $row = $query->lockForUpdate()->first();
+                if (! $row || ! $query->update(['event_pending' => false])) {
+                    return;
+                }
+                $amount = (int) ($row->booked_cent ?? $row->amount_cent);
+                PaymentRefunded::dispatch($fresh, $amount, $fresh->refunded_cent >= $fresh->amount_cent,
+                    $row->lines ? json_decode($row->lines, true, flags: JSON_THROW_ON_ERROR) : null);
+            });
         } catch (Throwable $e) {
-            // Wirft ein Listener (Zugang entziehen, Mail), stuenden Anspruch und
-            // Buchung sonst fest: die naechste Zustellung faende die Kennung
-            // belegt, gaebe `false` zurueck, und das Ereignis kaeme nie wieder.
-            // Geld zurueck, Zugang offen, ohne eine Zeile irgendwo. Also
-            // zuruecknehmen und werfen, wie `Chargebacks::record()` und
-            // `Fulfilment` an den Zwillingsstellen: der Anbieter stellt erneut
-            // zu und die Erstattung wird dann vollstaendig gebucht.
-            $this->rollBack($payment, $betrag, $reference, $e);
-
+            if ($amount > 0) {
+                $this->rollBack($payment, $amount, $reference, $e);
+            }
             throw $e;
         }
-
-        return true;
     }
 
     /**
@@ -118,6 +207,11 @@ class Refunds
     {
         try {
             DB::transaction(function () use ($payment, $betrag, $reference): void {
+                Payment::query()->lockForUpdate()->findOrFail($payment->id);
+                if (! DB::table('payment_refunds')->where('payment_id', $payment->id)
+                    ->where('reference', mb_substr((string) $reference, 0, 191))->where('event_pending', true)->exists()) {
+                    return;
+                }
                 Payment::query()
                     ->whereKey($payment->getKey())
                     ->where('refunded_cent', '>=', $betrag)
@@ -314,7 +408,7 @@ class Refunds
 
         $referenzen = DB::table('payment_refunds')
             ->where('payment_id', $payment->getKey())
-            ->orderBy('id')
+            ->whereNull('reversed_at')->orderBy('id')
             ->pluck('reference')
             ->all();
 

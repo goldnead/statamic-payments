@@ -251,9 +251,10 @@ class Checkout
                     // Preis. Ein Angebot mit Stückzahl löst nach dem letzten
                     // bezahlten Stück im Katalog nicht mehr auf; der Webhook
                     // dieser Zahlung kommt danach. Siehe EntitlementsBridge.
-                    'meta' => array_key_exists('grants', $line) && $line['grants'] !== null
-                        ? ['grants' => $line['grants']]
-                        : null,
+                    'meta' => array_filter([
+                        'digital' => ($line['digital'] ?? false) === true,
+                        'grants' => $line['grants'] ?? null,
+                    ], static fn ($value) => $value !== null),
                 ]);
             }
 

@@ -1,7 +1,6 @@
 <?php
 
 return [
-    'stock_catch_up' => 'Offene Bestandsbuchungen und Meldungen für bezahlte Bestellungen nachholen.',
     'stock_pending' => 'Bestandsverarbeitung für Zahlung :id steht aus.',
     'stock_failed' => 'Bestandsverarbeitung für Zahlung :id fehlgeschlagen.',
     'thanks_expired_title' => 'Dieser Link ist abgelaufen',

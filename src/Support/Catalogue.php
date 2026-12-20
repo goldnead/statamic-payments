@@ -259,6 +259,11 @@ class Catalogue
             return true;
         }
 
+        $lead = $product['product'] ?? null;
+        if (is_string($lead) && ($this->find($lead)['price_bound'] ?? false) === true) {
+            return true;
+        }
+
         // Bundle prices have no per-component allocation.
         foreach ($product['products'] ?? [] as $handle) {
             if (($this->find($handle)['price_bound'] ?? false) === true) {

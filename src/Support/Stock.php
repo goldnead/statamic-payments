@@ -52,7 +52,31 @@ final class Stock
         $payment->forceFill(['stock_status' => 'held'])->save();
     }
 
+    /** @param list<string> $handles */
+    public static function holdCycle(Payment $payment, array $handles): void
+    {
+        // The provider initiated this charge. Refusing checkout is no longer an option.
+        try {
+            self::hold($payment, [[
+                'requires_shipping' => $handles !== [],
+                'physical_handles' => $handles,
+                'quantity' => 1,
+            ]], null);
+        } catch (InsufficientStock) {
+            self::unavailable($payment);
+        }
+    }
+
     private static function releaseChain(Payment $original): void
+    {
+        foreach (Payment::query()->whereKey(self::tree($original))
+            ->where('stock_status', 'held')->get() as $held) {
+            self::release($held);
+        }
+    }
+
+    /** @return list<int> */
+    private static function tree(Payment $original): array
     {
         $root = $original;
         $parents = [];
@@ -61,10 +85,7 @@ final class Stock
             $root = Payment::find($parent) ?? $root;
         }
 
-        foreach (Payment::query()->whereKey([$root->id, ...self::descendants($root)])
-            ->where('stock_status', 'held')->get() as $held) {
-            self::release($held);
-        }
+        return [$root->id, ...self::descendants($root)];
     }
 
     /** @return list<int> */
@@ -83,14 +104,18 @@ final class Stock
 
     public static function release(Payment $payment): void
     {
+        self::releaseIf($payment, fn ($query) => $query->where('status', '!=', Payment::STATUS_PAID)->whereNull('paid_at'));
+    }
+
+    private static function releaseIf(Payment $payment, \Closure $eligible): void
+    {
         if ($payment->stock_status !== 'held') {
             return;
         }
 
-        DB::transaction(function () use ($payment) {
+        DB::transaction(function () use ($payment, $eligible) {
             $claimed = Payment::query()->whereKey($payment->id)
-                ->where('stock_status', 'held')->where('status', '!=', Payment::STATUS_PAID)
-                ->whereNull('meta->stock_commit_pending')->whereNull('fulfilled_at')->whereNull('paid_at')
+                ->where('stock_status', 'held')->whereNull('fulfilled_at')->where($eligible)
                 ->update(['stock_status' => 'released', 'checkout_key' => null]);
 
             if ($claimed) {
@@ -106,12 +131,17 @@ final class Stock
         }
 
         $days = max(1, (int) config('statamic-payments.stock.hold_days', 3));
-        Payment::query()->where('stock_status', 'held')
-            ->whereNull('paid_at')->whereNull('fulfilled_at')
-            ->where('created_at', '<=', $now->copy()->subDays($days))
-            ->eachById(function (Payment $payment) {
+        $minutes = max(1, (int) config('statamic-payments.stock.orphan_minutes', 30));
+        // Recheck the same conditions on UPDATE in case checkout finished during the sweep.
+        $expired = fn ($query) => $query->where('created_at', '<=', $now->copy()->subDays($days))
+            ->orWhere(fn ($orphan) => $orphan->where('status', Payment::STATUS_INITIATED)
+                ->whereNull('paid_at')->whereNull('meta->checkout_url')
+                ->where('created_at', '<', $now->copy()->subMinutes($minutes)));
+
+        Payment::query()->where('stock_status', 'held')->whereNull('fulfilled_at')->where($expired)
+            ->eachById(function (Payment $payment) use ($expired) {
                 try {
-                    self::release($payment);
+                    self::releaseIf($payment, $expired);
                 } catch (Throwable $error) {
                     Log::error('statamic-payments: stock release failed.', [
                         'payment_id' => $payment->id,
@@ -124,38 +154,33 @@ final class Stock
     /** Called only by the winner of the fulfilment claim. */
     public static function commit(Payment $payment): void
     {
-        if ($payment->meta['stock_event_pending'] ?? false) {
-            self::announceUnavailable($payment);
-
-            return;
-        }
-
         if (! in_array($payment->stock_status, ['held', 'released'], true)) {
             return;
         }
 
-        DB::transaction(function () use ($payment) {
-            $meta = (array) $payment->meta;
-            unset($meta['stock_commit_pending']);
-            if ($payment->stock_status === 'held' && app(HoldsStock::class)->commit($payment)) {
-                $payment->forceFill(['stock_status' => 'committed', 'meta' => $meta])->save();
+        if ($payment->stock_status === 'held' && app(HoldsStock::class)->commit($payment)) {
+            $payment->forceFill(['stock_status' => 'committed'])->save();
 
-                return;
-            }
-
-            $payment->forceFill([
-                'stock_status' => 'unavailable',
-                'meta' => ['stock_unavailable' => true, 'stock_event_pending' => true] + $meta,
-            ])->save();
-        });
-
-        if ($payment->stock_status === 'unavailable') {
-            self::announceUnavailable($payment);
+            return;
         }
+
+        self::unavailable($payment);
     }
 
-    private static function announceUnavailable(Payment $payment): void
+    private static function unavailable(Payment $payment): void
     {
+        $payment->forceFill([
+            'stock_status' => 'unavailable',
+            'meta' => ['stock_unavailable' => true, 'stock_event_pending' => true] + (array) $payment->meta,
+        ])->save();
+    }
+
+    public static function announceUnavailable(Payment $payment): void
+    {
+        if (! ($payment->meta['stock_event_pending'] ?? false)) {
+            return;
+        }
+
         StockUnavailableAfterPayment::dispatch($payment);
         $payment->refresh();
         $meta = (array) $payment->meta;

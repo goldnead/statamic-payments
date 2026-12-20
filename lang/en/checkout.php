@@ -1,7 +1,6 @@
 <?php
 
 return [
-    'stock_catch_up' => 'Retry pending stock bookings and notifications for paid orders.',
     'stock_pending' => 'Pending stock processing for payment :id.',
     'stock_failed' => 'Stock processing failed for payment :id.',
     'thanks_expired_title' => 'This link has expired',

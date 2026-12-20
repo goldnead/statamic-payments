@@ -12,7 +12,6 @@ use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
-use Mollie\Api\Exceptions\ApiException;
 use Throwable;
 
 /**
@@ -282,7 +281,7 @@ class Checkout
             // Different methods can have the same price.
             $checkoutKey = hash('sha256', $checkoutKey.$basket.json_encode($shipping, JSON_THROW_ON_ERROR));
         }
-        $payment = $checkoutKey !== null ? $this->liveCheckout($checkoutKey, Stock::required($lines)) : null;
+        $payment = $checkoutKey !== null ? $this->reusableCheckout($checkoutKey, Stock::required($lines)) : null;
         $reused = $payment !== null;
 
         if ($payment === null) {
@@ -292,7 +291,7 @@ class Checkout
                 } catch (UniqueConstraintViolationException $e) {
                     // Die andere Anfrage war schneller. Ihre Zeile ist die Zahlung;
                     // ist sie inzwischen keine mehr, entsteht eine eigene ohne Schluessel.
-                    $payment = $this->liveCheckout((string) $checkoutKey, Stock::required($lines));
+                    $payment = $this->reusableCheckout((string) $checkoutKey, Stock::required($lines));
                     $reused = $payment !== null;
                     $payment ??= $build(null);
                 }
@@ -416,24 +415,22 @@ class Checkout
                 return new CheckoutResult($payment->fresh() ?? $payment, $url);
             }
 
-            if (($e instanceof ApiException || $e instanceof CheckoutRejected)
-                && in_array($e->getCode(), [400, 402, 422], true)) {
-                Stock::release($payment);
-            }
-
             throw $e;
         }
 
-        $meta = is_array($payment->meta) ? $payment->meta : [];
-        $meta['checkout_url'] = $session->checkoutUrl;
+        // A webhook may already have recovered and fulfilled this payment.
+        $payment = DB::transaction(function () use ($payment, $session) {
+            $current = Payment::query()->lockForUpdate()->findOrFail($payment->getKey());
+            $current->forceFill([
+                'provider_id' => $session->providerId,
+                'status' => $current->status === Payment::STATUS_INITIATED ? Payment::STATUS_OPEN : $current->status,
+                'meta' => ['checkout_url' => $session->checkoutUrl] + (array) $current->meta,
+            ])->save();
 
-        $payment->forceFill([
-            'provider_id' => $session->providerId,
-            'status' => Payment::STATUS_OPEN,
-            'meta' => $meta,
-        ])->save();
+            return $current;
+        });
 
-        return new CheckoutResult($payment->fresh() ?? $payment, $session->checkoutUrl);
+        return new CheckoutResult($payment, $session->checkoutUrl);
     }
 
     /** How long an open checkout answers a repeated start with itself. */
@@ -479,6 +476,19 @@ class Checkout
         ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: $email);
     }
 
+    private function reusableCheckout(string $checkoutKey, bool $requiresHold): ?Payment
+    {
+        $existing = $this->liveCheckout($checkoutKey);
+
+        if ($requiresHold && $existing !== null && $existing->stock_status !== 'held') {
+            Payment::query()->whereKey($existing->getKey())->where('checkout_key', $checkoutKey)->update(['checkout_key' => null]);
+
+            return null;
+        }
+
+        return $existing;
+    }
+
     /**
      * The payment this key already stands for, if it is still a live one.
      *
@@ -486,7 +496,7 @@ class Checkout
      * hosted checkout is still open. Anything else lets go of the key so the
      * same basket can be bought again.
      */
-    protected function liveCheckout(string $checkoutKey, bool $requiresHold = false): ?Payment
+    protected function liveCheckout(string $checkoutKey): ?Payment
     {
         $existing = Payment::query()->where('checkout_key', $checkoutKey)->first();
 
@@ -494,7 +504,7 @@ class Checkout
             return null;
         }
 
-        $live = (! $requiresHold || $existing->stock_status === 'held') && in_array($existing->status, [Payment::STATUS_INITIATED, Payment::STATUS_OPEN], true)
+        $live = in_array($existing->status, [Payment::STATUS_INITIATED, Payment::STATUS_OPEN], true)
             && $existing->fulfilled_at === null
             && $existing->created_at !== null
             && $existing->created_at->gte(Carbon::now()->subMinutes(self::REUSE_MINUTES));
@@ -729,8 +739,7 @@ class Checkout
     protected function openResumeOf(Payment $original): ?CheckoutResult
     {
         $existing = Payment::query()
-            ->whereKey(Stock::descendants($original))
-            ->where(fn ($query) => $query->whereNull('stock_status')->orWhere('stock_status', 'held'))
+            ->where('meta->resumed_from', (int) $original->getKey())
             ->whereIn('status', [Payment::STATUS_INITIATED, Payment::STATUS_OPEN])
             ->whereNull('fulfilled_at')
             ->where('created_at', '>=', Carbon::now()->subMinutes(self::RESUME_REUSE_MINUTES))

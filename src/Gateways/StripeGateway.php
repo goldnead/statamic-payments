@@ -11,7 +11,6 @@ use Goldnead\StatamicPayments\Contracts\SubscriptionGateway;
 use Goldnead\StatamicPayments\Contracts\UpdatesSubscriptions;
 use Goldnead\StatamicPayments\Models\Payment;
 use Goldnead\StatamicPayments\Models\Subscription;
-use Goldnead\StatamicPayments\Support\CheckoutRejected;
 use Goldnead\StatamicPayments\Support\CheckoutSession;
 use Goldnead\StatamicPayments\Support\Money;
 use Goldnead\StatamicPayments\Support\ProviderUnavailable;
@@ -1214,10 +1213,6 @@ class StripeGateway implements ListsSubscriptions, PausesSubscriptions, ReadsCar
                 ]);
 
                 throw new ProviderUnavailable("statamic-payments: Stripe rejected the API key for [{$call}] ({$status}): {$message}");
-            }
-
-            if ($call === 'POST /v1/checkout/sessions' && in_array($status, [400, 402, 422], true)) {
-                throw new CheckoutRejected("statamic-payments: Stripe refused [{$call}] with {$status}: {$message}", $status);
             }
 
             throw new RuntimeException("statamic-payments: Stripe refused [{$call}] with {$status}: {$message}");

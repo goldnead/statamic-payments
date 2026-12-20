@@ -2,6 +2,7 @@
 
 namespace Goldnead\StatamicPayments\Support;
 
+use Goldnead\StatamicPayments\Contracts\HoldsStock;
 use Goldnead\StatamicPayments\Contracts\PaymentGateway;
 use Goldnead\StatamicPayments\Events\PaymentFailed;
 use Goldnead\StatamicPayments\Events\PaymentPaid;
@@ -9,6 +10,7 @@ use Goldnead\StatamicPayments\Events\SubscriptionCycleFailed;
 use Goldnead\StatamicPayments\Models\Payment;
 use Goldnead\StatamicPayments\Models\PaymentItem;
 use Goldnead\StatamicPayments\Models\Subscription;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Throwable;
 
@@ -77,7 +79,7 @@ class Fulfilment
         // is a customer paying every month into a system that has no record of
         // it. The evidence is the agreement, not the caller: the subscription id
         // comes from the provider's own answer.
-        $payment ??= $this->openCycle($providerId, $remote);
+        $payment ??= DB::transaction(fn () => $this->openCycle($providerId, $remote));
 
         if (! $payment) {
             // A payment this site never created. Nothing to fulfil, and nothing
@@ -519,7 +521,8 @@ class Fulfilment
         // `times_charged` zählt die bereits verbuchten Zyklen; die erste Rate
         // war die Erstzahlung, diese hier ist somit `times_charged + 2`.
         // Gezählt wird vor `recordCycle()`, das gleich danach hochzählt.
-        $katalog = app(Catalogue::class)->find($subscription->product);
+        $catalogue = app(Catalogue::class);
+        $katalog = $catalogue->find($subscription->product);
         $name = is_string($katalog['name'] ?? null) && $katalog['name'] !== ''
             ? $katalog['name']
             : $subscription->product;
@@ -540,6 +543,10 @@ class Fulfilment
             'discount_cent' => $abzug,
             'kind' => PaymentItem::KIND_PRIMARY,
         ]);
+
+        if ($katalog !== null && app()->bound(HoldsStock::class)) {
+            Stock::holdCycle($payment, $catalogue->physicalHandles($katalog));
+        }
 
         return $payment;
     }
@@ -589,7 +596,7 @@ class Fulfilment
 
     protected function recordUnpaid(Payment $payment, RemotePayment $remote): void
     {
-        if ($payment->isFulfilled() || $payment->paid_at !== null) {
+        if ($payment->isFulfilled()) {
             // A fulfilled payment is not downgraded. `normalise()` turns every
             // status this package has not met into `open`, so without this line
             // one unfamiliar provider status would reopen a finished order —
@@ -599,7 +606,10 @@ class Fulfilment
         }
 
         if ($payment->status !== $remote->status) {
-            $payment->forceFill(['status' => $remote->status])->save();
+            if (! Payment::query()->whereKey($payment->id)->whereNull('fulfilled_at')
+                ->update(['status' => $remote->status])) {
+                return;
+            }
             $payment = $payment->fresh() ?? $payment;
         }
 
@@ -614,7 +624,7 @@ class Fulfilment
         // the failure. A "your payment failed" mail twice is a support ticket.
         $claimed = Payment::query()
             ->whereKey($payment->getKey())
-            ->whereNull('failed_notified_at')
+            ->whereNull('fulfilled_at')->whereNull('failed_notified_at')
             ->update(['failed_notified_at' => now(), 'updated_at' => now()]);
 
         if ($claimed === 0) {
@@ -650,24 +660,32 @@ class Fulfilment
         // ("is it fulfilled? no, then fulfil") loses to a second request that
         // reads before the first writes — which is exactly what a redelivery
         // arriving twice within milliseconds looks like.
-        $claimed = Payment::query()
-            ->whereKey($payment->getKey())
-            ->where(fn ($q) => $q->where('amount_cent', 0)->orWhereColumn('refunded_cent', '<', 'amount_cent'))
-            ->whereNull('fulfilled_at')
-            ->update([
-                'status' => Payment::STATUS_PAID,
-                'paid_at' => $payment->paid_at ?? now(),
-                'fulfilled_at' => now(),
-                'updated_at' => now(),
-            ]);
+        [$claimed, $payment] = DB::transaction(function () use ($payment) {
+            $now = now();
+            $claimed = Payment::query()
+                ->whereKey($payment->getKey())
+                ->where(fn ($q) => $q->where('amount_cent', 0)->orWhereColumn('refunded_cent', '<', 'amount_cent'))
+                ->whereNull('charged_back_at')->whereNull('fulfilled_at')
+                ->update([
+                    'status' => Payment::STATUS_PAID,
+                    'paid_at' => $now,
+                    'fulfilled_at' => $now,
+                    'updated_at' => $now,
+                ]);
 
-        $payment = $payment->fresh() ?? $payment;
+            $payment = $payment->fresh() ?? $payment;
+
+            if ($claimed) {
+                Stock::commit($payment);
+            }
+
+            return [$claimed, $payment];
+        });
 
         // A Stripe refund may have arrived first. Keep the payment history
         // without granting access or triggering the invoice listeners.
         if ($claimed === 0 && ! $payment->fulfilled_at && $payment->amount_cent > 0
             && $payment->refunded_cent >= $payment->amount_cent) {
-            Stock::release($payment);
             Payment::query()->whereKey($payment->id)->whereNull('fulfilled_at')
                 ->whereColumn('refunded_cent', '>=', 'amount_cent')
                 ->update(['status' => Payment::STATUS_PAID, 'paid_at' => $payment->paid_at ?? now()]);
@@ -708,7 +726,7 @@ class Fulfilment
             // sieht und nicht die Geschichte.
             app(Abandonment::class)->settled($payment);
 
-            Stock::commit($payment);
+            Stock::announceUnavailable($payment);
             PaymentPaid::dispatch($payment);
         } catch (Throwable $e) {
             // Give the claim back and let the provider try again. The
@@ -753,7 +771,6 @@ class Fulfilment
             ->whereKey($payment->getKey())
             ->update([
                 'fulfilled_at' => null,
-                ...($payment->stock_status === 'held' ? ['meta->stock_commit_pending' => true] : []),
                 'updated_at' => now(),
             ]);
     }
@@ -947,10 +964,6 @@ class Fulfilment
     /** Der Abo-Schritt selbst. Wirft; die Aufrufer entscheiden, was das heisst. */
     protected function bringTheAgreementUpToDate(Payment $payment, RemotePayment $remote): void
     {
-        if ($payment->stock_status === 'unavailable') {
-            return;
-        }
-
         $subscriptions = app(Subscriptions::class);
 
         // A payment the provider made on its own: a cycle of a running
@@ -958,6 +971,10 @@ class Fulfilment
         if ($remote->subscriptionId) {
             $subscriptions->recordCycle($payment, $remote->subscriptionId, $remote->metadata);
 
+            return;
+        }
+
+        if ($payment->stock_status === 'unavailable') {
             return;
         }
 

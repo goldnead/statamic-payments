@@ -10,13 +10,17 @@ use Goldnead\StatamicPayments\Events\StockUnavailableAfterPayment;
 use Goldnead\StatamicPayments\Gateways\StripeGateway;
 use Goldnead\StatamicPayments\Models\Payment;
 use Goldnead\StatamicPayments\Models\PaymentItem;
+use Goldnead\StatamicPayments\Models\Subscription;
 use Goldnead\StatamicPayments\Support\Abandonment;
 use Goldnead\StatamicPayments\Support\Catalogue;
+use Goldnead\StatamicPayments\Support\Chargebacks;
 use Goldnead\StatamicPayments\Support\Checkout;
-use Goldnead\StatamicPayments\Support\CheckoutRejected;
+use Goldnead\StatamicPayments\Support\Discount;
 use Goldnead\StatamicPayments\Support\Fulfilment;
-use Goldnead\StatamicPayments\Support\ProviderUnavailable;
+use Goldnead\StatamicPayments\Support\Refunds;
 use Goldnead\StatamicPayments\Support\Shipping;
+use Goldnead\StatamicPayments\Support\Stock;
+use Goldnead\StatamicPayments\Support\Subscriptions;
 use Goldnead\StatamicPayments\Tests\TestCase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
@@ -56,6 +60,164 @@ class StockTest extends TestCase
         app(Fulfilment::class)->handle($payment->provider_id);
     }
 
+    private function physicalSubscription(): Subscription
+    {
+        config([
+            'statamic-payments.products.cd.interval' => '1 month',
+            'statamic-payments.follow_up.collect_mandate' => true,
+        ]);
+        $first = app(Subscriptions::class)->start('cd', ['email' => 'buyer@example.com'], shipping: $this->pickup);
+        $this->pay($first->payment);
+        $this->app->instance(HoldsStock::class, $this->stock);
+
+        return Subscription::sole();
+    }
+
+    #[Test]
+    public function physical_cycle_books_once_even_on_redelivery(): void
+    {
+        $subscription = $this->physicalSubscription();
+        $id = $this->gateway->arrive('cd', 1000, $subscription->provider_id);
+        $payment = app(Fulfilment::class)->handle($id);
+        app(Fulfilment::class)->handle($id);
+
+        $this->assertSame([[['handle' => 'cd', 'quantity' => 1]]], $this->stock->requests);
+        $this->assertSame('committed', $payment->stock_status);
+        $this->assertSame(1, $this->stock->commits);
+        $this->assertSame(1, $subscription->fresh()->times_charged);
+    }
+
+    #[Test]
+    public function physical_cycle_survives_refused_hold(): void
+    {
+        $this->stock->refuse = true;
+        $this->assertUnavailableCycle();
+        $this->assertCount(1, $this->stock->requests);
+        $this->assertSame(0, $this->stock->commits);
+    }
+
+    #[Test]
+    public function physical_cycle_survives_refused_commit(): void
+    {
+        $this->stock->refuseCommit = true;
+        $this->assertUnavailableCycle();
+        $this->assertSame(1, $this->stock->commits);
+    }
+
+    private function assertUnavailableCycle(): void
+    {
+        $subscription = $this->physicalSubscription();
+        Event::fake([StockUnavailableAfterPayment::class, PaymentPaid::class]);
+        $id = $this->gateway->arrive('cd', 1000, $subscription->provider_id);
+        $payment = app(Fulfilment::class)->handle($id);
+        app(Fulfilment::class)->handle($id);
+
+        $this->assertSame('unavailable', $payment->stock_status);
+        $this->assertTrue($payment->meta['stock_unavailable']);
+        Event::assertDispatchedTimes(StockUnavailableAfterPayment::class, 1);
+        Event::assertDispatched(PaymentPaid::class, fn ($event) => $event->payment->meta['stock_unavailable']);
+        $this->assertSame(Subscription::STATUS_ACTIVE, $subscription->refresh()->status);
+        $this->assertSame(1, $subscription->times_charged);
+        $this->assertSame($subscription->id, $payment->subscription_id);
+    }
+
+    #[Test]
+    public function checkout_preserves_unavailable_webhook_during_provider_call(): void
+    {
+        $this->app->instance(HoldsStock::class, $this->stock);
+        $this->gateway->whileCalling = function (array $payload) {
+            Stock::release(Payment::findOrFail($payload['metadata']['payment_id']));
+            $this->gateway->knows('tr_1', Payment::STATUS_PAID, $payload['metadata']);
+            app(Fulfilment::class)->handle('tr_1');
+        };
+
+        $payment = $this->order()->refresh();
+        $this->assertTrue($payment->meta['stock_unavailable']);
+        $this->assertSame('unavailable', $payment->stock_status);
+        $this->assertSame(Payment::STATUS_PAID, $payment->status);
+        $this->assertSame('https://checkout.example/tr_1', $payment->meta['checkout_url']);
+    }
+
+    #[Test]
+    public function single_offer_inherits_price_protection(): void
+    {
+        config([
+            'statamic-payments.products.cd.price_bound' => true,
+            'statamic-payments.products.offer:cd' => ['type' => 'physical', 'product' => 'cd', 'amount_cent' => 1000],
+        ]);
+        $payment = $this->checkout->start('offer:cd', discount: new Discount('SAVE', 500), shipping: $this->pickup)->payment;
+
+        $this->assertSame(1000, $payment->amount_cent);
+        $this->assertNull($payment->discount_code);
+        $this->assertTrue($payment->items()->where('kind', PaymentItem::KIND_PRIMARY)->sole()->meta['price_bound']);
+    }
+
+    private function failedListener(): Payment
+    {
+        $this->app->instance(HoldsStock::class, $this->stock);
+        $payment = $this->order();
+        Event::listen(PaymentPaid::class, function () {
+            throw new \RuntimeException('listener');
+        });
+        try {
+            $this->pay($payment);
+            $this->fail('Expected listener failure');
+        } catch (\RuntimeException $error) {
+            $this->assertSame('listener', $error->getMessage());
+        }
+
+        $this->assertNull($payment->refresh()->fulfilled_at);
+        $this->assertNotNull($payment->paid_at);
+
+        return $payment;
+    }
+
+    #[Test]
+    public function provider_failure_after_listener_error_is_announced_once(): void
+    {
+        $payment = $this->failedListener();
+        Event::fake([PaymentFailed::class]);
+        $this->gateway->markStatus($payment->provider_id, Payment::STATUS_FAILED);
+        app(Fulfilment::class)->handle($payment->provider_id);
+        app(Fulfilment::class)->handle($payment->provider_id);
+
+        $this->assertSame(Payment::STATUS_FAILED, $payment->refresh()->status);
+        Event::assertDispatchedTimes(PaymentFailed::class, 1);
+        $this->assertSame('committed', $payment->stock_status);
+        $this->assertSame(0, $this->stock->releases);
+    }
+
+    #[Test]
+    public function successful_retry_resets_paid_at_without_rebooking(): void
+    {
+        $payment = $this->failedListener();
+        Event::fake([PaymentPaid::class]);
+        $this->travel(5)->minutes();
+        $this->pay($payment);
+        $retry = $payment->fresh();
+        $this->assertTrue($retry->paid_at->gt($payment->paid_at));
+        $this->assertTrue($retry->paid_at->eq($retry->fulfilled_at));
+        $this->assertSame(1, $this->stock->commits);
+    }
+
+    #[Test]
+    public function legacy_live_checkout_override_still_runs(): void
+    {
+        $checkout = new class($this->gateway, app(Catalogue::class)) extends Checkout
+        {
+            public bool $called = false;
+
+            protected function liveCheckout(string $checkoutKey): ?Payment
+            {
+                $this->called = true;
+
+                return parent::liveCheckout($checkoutKey);
+            }
+        };
+        $checkout->start('cd', ['email' => 'buyer@example.com'], shipping: $this->pickup);
+        $this->assertTrue($checkout->called);
+    }
+
     #[Test]
     public function offers_share_the_same_variant(): void
     {
@@ -69,24 +231,13 @@ class StockTest extends TestCase
     }
 
     #[Test]
-    public function active_grandchild_is_reused_from_the_original_link(): void
-    {
-        $this->app->instance(HoldsStock::class, $this->stock);
-        $a = $this->order();
-        $b = $this->checkout->resume($a)->payment;
-        $c = $this->checkout->resume($b);
-        $again = $this->checkout->resume($a);
-        $this->assertSame($c->payment->id, $again->payment->id);
-        $this->assertSame($c->checkoutUrl, $again->checkoutUrl);
-        $this->assertSame($c->payment->id, $this->stock->held());
-    }
-
-    #[Test]
     public function expired_resume_transfers_the_last_unit_from_a_descendant(): void
     {
         $this->app->instance(HoldsStock::class, $this->stock);
         $a = $this->order();
+        $this->travel(61)->minutes();
         $b = $this->checkout->resume($a)->payment;
+        $this->travel(61)->minutes();
         $c = $this->checkout->resume($b)->payment;
         $this->travel(61)->minutes();
         $next = $this->checkout->resume($a)->payment;
@@ -99,6 +250,7 @@ class StockTest extends TestCase
     {
         $this->app->instance(HoldsStock::class, $this->stock);
         $a = $this->order();
+        $this->travel(61)->minutes();
         $this->stock->refuse = true;
         $this->assertNull($this->checkout->resume($a));
         $this->assertSame('held', $a->fresh()->stock_status);
@@ -107,7 +259,26 @@ class StockTest extends TestCase
     }
 
     #[Test]
-    public function commit_failure_preserves_paid_at_across_retry(): void
+    public function resume_from_sibling_transfers_stock_and_late_payment_is_unavailable(): void
+    {
+        $this->app->instance(HoldsStock::class, $this->stock);
+        $a = $this->order();
+        $this->travel(61)->minutes();
+        $b = $this->checkout->resume($a)->payment;
+        $this->travel(61)->minutes();
+        $c = $this->checkout->resume($a)->payment;
+        $this->assertSame($a->id, $c->meta['resumed_from']);
+        $this->assertNotSame($b->id, $c->id);
+        $next = $this->checkout->resume($b)->payment;
+        $this->assertSame($b->id, $next->meta['resumed_from']);
+        $this->assertSame('released', $c->fresh()->stock_status);
+        $this->assertCount(4, $this->stock->requests);
+        $this->pay($c);
+        $this->assertTrue($c->fresh()->meta['stock_unavailable']);
+        $this->assertSame($next->id, $this->stock->held());
+    }
+
+    private function failedBooking(): Payment
     {
         $this->app->instance(HoldsStock::class, $this->stock);
         $payment = $this->order();
@@ -118,41 +289,56 @@ class StockTest extends TestCase
         } catch (\RuntimeException $e) {
             $this->assertSame('commit', $e->getMessage());
         }
-        $paid = $payment->fresh();
-        $this->assertNotNull($paid->paid_at);
-        $this->assertTrue($paid->isPaid());
-        $this->assertTrue($paid->meta['stock_commit_pending']);
-        $this->travel(5)->minutes();
+        $this->stock->failCommit = false;
+        $this->assertSame($payment->status, $payment->fresh()->status);
+        $this->assertNull($payment->fresh()->paid_at);
         $this->assertNull($payment->fresh()->fulfilled_at);
         $this->assertSame($payment->id, $this->stock->held());
-        $this->stock->failCommit = false;
-        $this->pay($payment);
-        $this->assertEquals($paid->paid_at, $payment->fresh()->paid_at);
-        $this->assertArrayNotHasKey('stock_commit_pending', $payment->fresh()->meta);
-        $this->assertSame('committed', $payment->fresh()->stock_status);
+
+        return $payment;
     }
 
     #[Test]
-    public function sweep_keeps_paid_hold_until_catch_up(): void
+    public function commit_failure_rolls_back_claim_and_retry_books_once(): void
     {
-        $this->app->instance(HoldsStock::class, $this->stock);
-        $payment = $this->order();
-        $this->stock->failCommit = true;
-        try {
-            $this->pay($payment);
-            $this->fail();
-        } catch (\RuntimeException $e) {
-            $this->assertSame('commit', $e->getMessage());
-        }
-        app(Abandonment::class)->sweep($payment->created_at->copy()->addDays(3));
-        $this->assertSame($payment->id, $this->stock->held());
-        $this->stock->failCommit = false;
-        $this->artisan('payments:stock-catch-up')->assertSuccessful();
+        Event::fake([PaymentPaid::class]);
+        $payment = $this->failedBooking();
+        Event::assertNotDispatched(PaymentPaid::class);
+        $this->pay($payment);
+        $this->pay($payment);
+        $this->assertSame(2, $this->stock->commits);
         $this->assertSame('committed', $payment->fresh()->stock_status);
+        Event::assertDispatchedTimes(PaymentPaid::class, 1);
     }
 
     #[Test]
-    public function free_commit_failure_can_be_caught_up(): void
+    public function full_refund_before_retry_leaves_hold_for_sweep(): void
+    {
+        $payment = $this->failedBooking();
+        app(Refunds::class)->record($payment, $payment->amount_cent, 'ref_1');
+        $this->pay($payment);
+        $this->assertNull($payment->fresh()->fulfilled_at);
+        $this->assertSame($payment->id, $this->stock->held());
+        app(Abandonment::class)->sweep(now()->addDays(3));
+        $this->assertNull($this->stock->held());
+        $this->assertSame(1, $this->stock->releases);
+    }
+
+    #[Test]
+    public function chargeback_before_retry_leaves_hold_for_sweep(): void
+    {
+        $payment = $this->failedBooking();
+        app(Chargebacks::class)->record($payment, 'cb_1');
+        $this->pay($payment);
+        $this->assertNull($payment->fresh()->fulfilled_at);
+        $this->assertSame($payment->id, $this->stock->held());
+        app(Abandonment::class)->sweep(now()->addDays(3));
+        $this->assertNull($this->stock->held());
+        $this->assertSame(1, $this->stock->releases);
+    }
+
+    #[Test]
+    public function free_commit_failure_leaves_unpaid_hold_for_sweep(): void
     {
         $this->app->instance(HoldsStock::class, $this->stock);
         config(['statamic-payments.products.cd.amount_cent' => 0]);
@@ -165,36 +351,43 @@ class StockTest extends TestCase
         }
         $payment = Payment::sole();
         $this->assertSame($payment->id, $this->stock->held());
-        $this->assertTrue($payment->isPaid());
-        $this->assertNotNull($payment->paid_at);
-        $this->assertTrue($payment->meta['stock_commit_pending']);
-        $this->stock->failCommit = false;
-        $this->artisan('payments:stock-catch-up --dry-run')->assertSuccessful();
-        $this->assertSame(1, $this->stock->commits);
-        $this->artisan('payments:stock-catch-up')->assertSuccessful();
-        $this->assertSame('committed', $payment->fresh()->stock_status);
-        $this->assertNotNull($payment->fresh()->fulfilled_at);
+        $this->assertFalse($payment->isPaid());
+        $this->assertNull($payment->paid_at);
+        $this->assertNull($payment->fulfilled_at);
+        app(Abandonment::class)->sweep($payment->created_at->copy()->addDays(3));
+        $this->assertNull($this->stock->held());
     }
 
     #[Test]
-    public function stripe_conflict_keeps_stock_but_validation_refusal_releases_it(): void
+    public function stripe_refusal_leaves_stock_held_until_orphan_timeout(): void
     {
         $this->app->instance(HoldsStock::class, $this->stock);
-        Http::fake([
-            'api.stripe.com/*' => Http::sequence()
-                ->push(['error' => ['message' => 'conflict']], 409)
-                ->push(['error' => ['message' => 'invalid']], 400),
-        ]);
+        Http::fake(['api.stripe.com/*' => Http::response(['error' => ['message' => 'invalid']], 400)]);
         $this->checkout = new Checkout(new StripeGateway('test', 'https://api.stripe.com'), app(Catalogue::class));
-        foreach (['held', 'released'] as $status) {
-            try {
-                $this->order();
-                $this->fail();
-            } catch (\RuntimeException $error) {
-                $this->assertSame($status, Payment::latest('id')->first()->stock_status);
-            }
-            app(Abandonment::class)->sweep(now()->addDays(4));
+        try {
+            $this->order();
+            $this->fail();
+        } catch (\RuntimeException) {
+            Http::assertSent(fn ($request) => ! $request->hasHeader('Idempotency-Key'));
         }
+
+        $payment = Payment::sole();
+        $this->assertSame($payment->id, $this->stock->held());
+        config(['statamic-payments.stock.orphan_minutes' => 12]);
+        app(Abandonment::class)->sweep($payment->created_at->copy()->addMinutes(12));
+        $this->assertSame($payment->id, $this->stock->held());
+        app(Abandonment::class)->sweep($payment->created_at->copy()->addMinutes(13));
+        $this->assertNull($this->stock->held());
+    }
+
+    #[Test]
+    public function orphan_sweep_keeps_initiated_payment_with_checkout_url(): void
+    {
+        $this->app->instance(HoldsStock::class, $this->stock);
+        $payment = $this->order();
+        $payment->forceFill(['status' => Payment::STATUS_INITIATED])->save();
+        app(Abandonment::class)->sweep(now()->addHour());
+        $this->assertSame($payment->id, $this->stock->held());
     }
 
     #[Test]
@@ -211,7 +404,10 @@ class StockTest extends TestCase
             }
             $payment = Payment::latest('id')->first();
             $this->assertSame($payment->id, $this->stock->held());
-            app(Abandonment::class)->sweep(now()->addDays(4));
+            app(Abandonment::class)->sweep($payment->created_at->copy()->addMinutes(30));
+            $this->assertSame($payment->id, $this->stock->held());
+            app(Abandonment::class)->sweep($payment->created_at->copy()->addMinutes(31));
+            $this->assertNull($this->stock->held());
         }
     }
 
@@ -259,22 +455,6 @@ class StockTest extends TestCase
     }
 
     #[Test]
-    public function only_definitive_creation_errors_release_stock(): void
-    {
-        $this->app->instance(HoldsStock::class, $this->stock);
-        foreach (['released' => new CheckoutRejected('validation', 422), 'held' => new ProviderUnavailable] as $status => $error) {
-            $this->gateway->whileCalling = fn () => throw $error;
-            try {
-                $this->order();
-                $this->fail();
-            } catch (\Throwable $e) {
-                $this->assertSame($error, $e);
-            }
-            $this->assertSame($status, Payment::orderByDesc('id')->first()->stock_status);
-        }
-    }
-
-    #[Test]
     public function enabling_stock_invalidates_unreserved_checkouts(): void
     {
         $start = fn () => $this->checkout->start('cd', ['email' => 'a@example.com'], shipping: $this->pickup)->payment;
@@ -307,7 +487,10 @@ class StockTest extends TestCase
     #[Test]
     public function without_binding_physical_orders_still_work(): void
     {
-        $payment = $this->order();
+        $original = $this->order();
+        $payment = $this->checkout->resume($original)->payment;
+        $this->assertNotSame($original->id, $payment->id);
+        $this->assertSame($payment->id, $this->checkout->resume($original)->payment->id);
         $this->pay($payment);
         $this->assertTrue($payment->fresh()->isFulfilled());
         $this->assertNull($payment->fresh()->stock_status);
@@ -430,6 +613,8 @@ final class FakeStock implements HoldsStock
 
     public ?int $failRelease = null;
 
+    public bool $refuseCommit = false;
+
     public bool $failCommit = false;
 
     public function __construct()
@@ -464,6 +649,12 @@ final class FakeStock implements HoldsStock
     public function commit(Payment $payment): bool
     {
         $this->commits++;
+        if ($this->refuseCommit) {
+            $this->release($payment);
+
+            return false;
+        }
+
         $rows = DB::table('fake_stock')->where('payment_id', $payment->id)->update(['sold' => 1]);
         if ($this->failCommit) {
             throw new \RuntimeException('commit');

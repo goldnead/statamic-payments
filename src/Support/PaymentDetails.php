@@ -150,7 +150,6 @@ final class PaymentDetails
      */
     public const RESERVED_META = [
         'stock_unavailable',
-        'stock_commit_pending',
         'stock_event_pending',
         'shipping_address',
         'subscription_intent',

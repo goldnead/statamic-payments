@@ -6,10 +6,13 @@ use Goldnead\StatamicOffers\Offers;
 use Goldnead\StatamicPayments\Gateways\StripeGateway;
 use Goldnead\StatamicPayments\Http\Resources\Cp\PaymentDetail;
 use Goldnead\StatamicPayments\Models\Payment;
+use Goldnead\StatamicPayments\Portal\Display;
+use Goldnead\StatamicPayments\Support\Catalogue;
 use Goldnead\StatamicPayments\Support\Checkout;
 use Goldnead\StatamicPayments\Support\Discount;
 use Goldnead\StatamicPayments\Support\PaymentDetails;
 use Goldnead\StatamicPayments\Support\Shipping;
+use Goldnead\StatamicPayments\Tests\Support\FakeGateway;
 use Goldnead\StatamicPayments\Tests\TestCase;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\URL;
@@ -26,6 +29,114 @@ class ShippingTest extends TestCase
     {
         parent::setUp();
         config(['statamic-payments.products.cd' => ['type' => 'physical', 'name' => 'CD', 'amount_cent' => 1000]]);
+    }
+
+    #[Test]
+    public function physical_bundle_parts_require_shipping_on_primary_and_bump_lines(): void
+    {
+        config([
+            'statamic-payments.products.kurs' => ['type' => 'course', 'digital' => false, 'amount_cent' => 100],
+            'statamic-payments.products.paket' => ['type' => 'course', 'digital' => false, 'amount_cent' => 200, 'products' => ['kurs', 'cd']],
+        ]);
+        $checkout = app(Checkout::class);
+        foreach (['paket', ['kurs', 'paket']] as $basket) {
+            $this->assertNull($checkout->start($basket));
+            $this->assertSame(__('statamic-payments::checkout.refused_shipping'), $checkout->refusal());
+            $this->assertNull($checkout->start($basket, shipping: new Shipping('post', 'Brief', 250)));
+            $this->assertSame(__('statamic-payments::checkout.refused_shipping_address'), $checkout->refusal());
+        }
+        $this->assertSame(0, Payment::count());
+        $this->assertSame(0, $this->gateway->created);
+        $this->assertSame(450, $checkout->start('paket', details: self::DETAILS, shipping: new Shipping('post', 'Brief', 250))->payment->amount_cent);
+    }
+
+    #[Test]
+    public function delivery_cannot_bypass_digital_country_restrictions(): void
+    {
+        require_once __DIR__.'/../Fakes/offers-facade.php';
+        $checkout = app(Checkout::class);
+        $shipping = new Shipping('post', 'Brief', 250);
+        $buyer = ['country' => 'CH'];
+        try {
+            Offers::$notIn = ['noten-paket' => ['CH']];
+            foreach (['noten-paket', ['cd', 'noten-paket']] as $basket) {
+                $this->assertNull($checkout->start($basket, $buyer, details: self::DETAILS, shipping: $shipping));
+                $this->assertSame(__('statamic-payments::checkout.refused_country'), $checkout->refusal());
+            }
+            $this->assertSame(0, Payment::count());
+            $this->assertSame(0, $this->gateway->created);
+            Offers::$notIn = ['cd' => ['CH'], 'noten-paket' => ['DE']];
+            $this->assertNotNull($checkout->start(['cd', 'noten-paket'], $buyer, details: self::DETAILS, shipping: $shipping));
+        } finally {
+            Offers::$notIn = [];
+        }
+    }
+
+    #[Test]
+    public function stripe_checks_total_with_shipping_after_discount_before_insert(): void
+    {
+        $gateway = new class extends FakeGateway
+        {
+            public function provider(): string
+            {
+                return 'stripe';
+            }
+        };
+        $checkout = new Checkout($gateway, app(Catalogue::class));
+        config(['statamic-payments.products.cd.amount_cent' => 99_999_999]);
+        $shipping = new Shipping('post', 'Brief', 1);
+        try {
+            $checkout->start('cd', details: self::DETAILS, shipping: $shipping);
+            $this->fail('Stripe overflow accepted');
+        } catch (InvalidArgumentException) {
+            $this->assertSame(0, Payment::count());
+            $this->assertSame(0, $gateway->created);
+        }
+
+        $payment = $checkout->start('cd', discount: new Discount('SALE', 1), details: self::DETAILS, shipping: $shipping)->payment;
+        $this->assertSame(99_999_999, $payment->amount_cent);
+    }
+
+    #[Test]
+    public function quantity_must_fit_the_column_even_with_a_higher_catalogue_limit(): void
+    {
+        config(['statamic-payments.products.cd.max_quantity' => 100_000]);
+        $checkout = app(Checkout::class);
+        $shipping = new Shipping('post', 'Brief', 1);
+        $this->assertNull($checkout->start(['cd' => 65_536], details: self::DETAILS, shipping: $shipping));
+        $this->assertSame(0, Payment::count());
+        $this->assertSame(0, $this->gateway->created);
+        $payment = $checkout->start(['cd' => 65_535], details: self::DETAILS, shipping: $shipping)->payment;
+        $this->assertSame(65_535, $payment->items->sole('kind', 'primary')->quantity);
+    }
+
+    #[Test]
+    public function large_discount_is_split_exactly_without_overflow(): void
+    {
+        config([
+            'statamic-payments.products.cd.amount_cent' => 4_000_000_000,
+            'statamic-payments.products.heft' => ['amount_cent' => 1_000_000_000],
+        ]);
+        $payment = app(Checkout::class)->start(['cd', 'heft'], discount: new Discount('SALE', 3_000_000_001),
+            details: self::DETAILS, shipping: new Shipping('post', 'Brief', 250))->payment;
+        $this->assertSame(2_000_000_249, $payment->amount_cent);
+        $this->assertSame(['primary' => 2_400_000_001, 'bump' => 600_000_000, 'shipping' => 0], $payment->items->pluck('discount_cent', 'kind')->all());
+    }
+
+    #[Test]
+    public function portal_deducts_the_discount_before_the_total(): void
+    {
+        $payment = app(Checkout::class)->start(['cd' => 2], discount: new Discount('SALE', 500),
+            details: self::DETAILS, shipping: new Shipping('post', 'Brief', 250))->payment;
+        $this->gateway->markPaid($payment->provider_id);
+        $this->postJson(route('statamic-payments.webhook'), ['id' => $payment->provider_id]);
+        $payment->refresh();
+        $this->view('statamic-payments::portal.order', [
+            'payment' => $payment, 'lines' => $payment->items, 'name' => 'CD', 'invoice' => null,
+        ])->assertSeeInOrder([
+            Display::money(2000, 'EUR'), Display::money(250, 'EUR'),
+            __('statamic-payments::portal.order_discount'), Display::money(-500, 'EUR'), Display::money(1750, 'EUR'),
+        ]);
     }
 
     #[Test]

@@ -22,6 +22,12 @@
                         <td class="num">{{ \Goldnead\StatamicPayments\Portal\Display::money($line->lineTotalCent(), $payment->currency) }}</td>
                     </tr>
                 @endforeach
+                @if ($payment->discount_cent > 0)
+                    <tr>
+                        <td>{{ __('statamic-payments::portal.order_discount') }}</td>
+                        <td class="num">{{ \Goldnead\StatamicPayments\Portal\Display::money(-$payment->discount_cent, $payment->currency) }}</td>
+                    </tr>
+                @endif
                 <tr class="total">
                     <td>{{ \Goldnead\StatamicPayments\Support\Anrede::trans('statamic-payments::portal.order_total') }}</td>
                     <td class="num">{{ \Goldnead\StatamicPayments\Portal\Display::money((int) $payment->amount_cent, $payment->currency) }}</td>

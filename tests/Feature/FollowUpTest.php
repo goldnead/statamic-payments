@@ -102,6 +102,9 @@ class FollowUpTest extends TestCase
         $original = $this->paidPayment();
         $this->gateway->mandates[] = 'cst_maria';
         $follow = app(FollowUp::class);
+        config(['statamic-payments.products.paket' => ['amount_cent' => 500, 'products' => ['begleit-cd']]]);
+        $this->assertNull($follow->accept($original, 'paket'));
+        $this->assertSame(__('statamic-payments::checkout.refused_physical_follow_up'), $follow->refusal());
         $this->assertNull($follow->accept($original, 'begleit-cd'));
         $this->assertSame(__('statamic-payments::checkout.refused_physical_follow_up'), $follow->refusal());
         $this->assertSame(1, Payment::count());

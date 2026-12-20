@@ -544,7 +544,15 @@ final class PaymentDetails
 
         $address = [];
         foreach ($fields as $key => $value) {
-            if ($value !== null && ! is_string($value)) {
+            $limit = match ($key) {
+                'country' => 2,
+                'postal_code' => 20,
+                'name', 'company', 'city' => 100,
+                default => 191,
+            };
+
+            if ($value !== null && (! is_string($value) || mb_strlen($value) > $limit
+                || preg_match('/[\p{Cc}\p{Zl}\p{Zp}]/u', $value) !== 0)) {
                 throw new InvalidArgumentException("statamic-payments: Invalid shipping_address.$key.");
             }
             if (is_string($value) && trim($value) !== '') {

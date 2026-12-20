@@ -183,13 +183,14 @@ class FollowUp
             return null;
         }
 
-        $product = app(Catalogue::class)->find($productHandle);
+        $catalogue = app(Catalogue::class);
+        $product = $catalogue->find($productHandle);
 
         if (! $product) {
             return null;
         }
 
-        if (($product['type'] ?? null) === 'physical') {
+        if ($catalogue->requiresShipping($product)) {
             $this->refusal = CheckoutGuard::message('physical_follow_up');
 
             return null;

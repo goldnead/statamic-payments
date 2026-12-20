@@ -87,10 +87,12 @@ class Checkout
             return null;
         }
 
-        if ($shipping === null && in_array('physical', array_column($lines, 'type'), true)) {
-            $this->refusal = CheckoutGuard::message('shipping');
+        foreach ($lines as $line) {
+            if ($line['requires_shipping'] && $shipping === null) {
+                $this->refusal = CheckoutGuard::message('shipping');
 
-            return null;
+                return null;
+            }
         }
 
         if ($shipping?->requiresAddress && $details->shipping() === null) {
@@ -99,13 +101,17 @@ class Checkout
             return null;
         }
 
-        // Die Länderregel eines Angebots, ein zweites Mal (statamic-offers O3).
-        // Die Kasse des Angebots prüft sie schon; hier steht sie noch einmal,
-        // weil nicht jede Kasse die des Angebots ist.
-        if (! self::soldIn(array_map(fn (array $l) => (string) $l['handle'], $lines), $details->shipping()['country'] ?? $buyer['country'] ?? null)) {
-            $this->refusal = CheckoutGuard::message('country');
+        foreach ($lines as $line) {
+            $country = $buyer['country'] ?? null;
+            if ($line['requires_shipping']) {
+                $country = $details->shipping()['country'] ?? $country;
+            }
 
-            return null;
+            if (! self::soldIn([(string) $line['handle']], $country)) {
+                $this->refusal = CheckoutGuard::message('country');
+
+                return null;
+            }
         }
 
         // The door (P7): block list, rate limit, captcha. Before the row and
@@ -119,7 +125,15 @@ class Checkout
         }
 
         $primary = $lines[0];
-        $gross = array_sum(array_map(fn (array $l) => $l['amount_cent'] * $l['quantity'], $lines));
+        $gross = 0;
+        foreach ($lines as $line) {
+            // Even the largest storable discount cannot rescue a larger basket.
+            if ($line['amount_cent'] > Shipping::MAX_CENT
+                || 2 * Shipping::MAX_CENT - $gross < $line['amount_cent'] * $line['quantity']) {
+                throw new \InvalidArgumentException('statamic-payments: Order exceeds storage limits.');
+            }
+            $gross += $line['amount_cent'] * $line['quantity'];
+        }
 
         // Clamped here rather than trusted, even though a Discount is always
         // built by server-side code. A discount bigger than the basket would
@@ -138,9 +152,12 @@ class Checkout
         // Split the discount over merchandise only, then add delivery once.
         $total = $gross - $off + ($shipping->amountCent ?? 0);
 
-        if ($shipping !== null && ($total > Shipping::MAX_CENT || $off > Shipping::MAX_CENT
-            || max(array_column($lines, 'amount_cent')) > Shipping::MAX_CENT)) {
-            throw new \InvalidArgumentException('statamic-payments: Shipping order exceeds storage limits.');
+        if ($total > Shipping::MAX_CENT || $off > Shipping::MAX_CENT) {
+            throw new \InvalidArgumentException('statamic-payments: Order exceeds storage limits.');
+        }
+
+        if ($this->gateway->provider() === 'stripe' && $total > 99_999_999) {
+            throw new \InvalidArgumentException('statamic-payments: Order exceeds Stripe payment limit.');
         }
 
         // Bind the quote to the same resolved lines that will be charged.
@@ -582,6 +599,16 @@ class Checkout
             return null;
         }
 
+        $intent = $original->meta['subscription_intent'] ?? null;
+        if ($intent !== null) {
+            $subscriptions = app(Subscriptions::class);
+            $plan = $subscriptions->planFor($original->product);
+            if (! $subscriptions->canStart() || ! $plan || ($intent['product'] ?? null) !== $original->product
+                || Arr::only($plan, ['interval', 'times', 'trial_days']) != Arr::except((array) $intent, ['product'])) {
+                return null;
+            }
+        }
+
         if (! $original->items->contains('kind', PaymentItem::KIND_SHIPPING) && ($existing = $this->openResumeOf($original))) {
             return $existing;
         }
@@ -646,12 +673,17 @@ class Checkout
             ? new Discount($original->discount_code, (int) $original->discount_cent)
             : null;
 
+        $own = ['resumed_from' => (int) $original->getKey()];
+        if ($intent !== null) {
+            $own['subscription_intent'] = $intent;
+        }
+
         $result = $this->begin(
             $products,
             $buyer,
             $returnUrl,
             $discount,
-            PaymentDetails::from($details)->withSubjectOf($original)->plus(['resumed_from' => (int) $original->getKey()]),
+            PaymentDetails::from($details)->withSubjectOf($original)->plus($own),
             $shipping,
             $original,
         );
@@ -689,7 +721,9 @@ class Checkout
 
         $url = is_array($existing?->meta) ? ($existing->meta['resume_checkout_url'] ?? null) : null;
 
-        if ($existing === null || ! is_string($url) || $url === '') {
+        if ($existing === null
+            || ($original->meta['subscription_intent'] ?? null) !== ($existing->meta['subscription_intent'] ?? null)
+            || ! is_string($url) || $url === '') {
             return null;
         }
 
@@ -827,7 +861,7 @@ class Checkout
             $max = $min;
         }
 
-        return $quantity >= $min && $quantity <= $max;
+        return $quantity >= $min && $quantity <= min($max, 65_535);
     }
 
     /**
@@ -1022,7 +1056,7 @@ class Checkout
                 return [];
             }
 
-            $lines[] = $product + ['quantity' => $quantity];
+            $lines[] = ['quantity' => $quantity, 'requires_shipping' => $this->catalogue->requiresShipping($product)] + $product;
         }
 
         // One currency per payment. A provider is handed a single amount and a

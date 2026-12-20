@@ -62,7 +62,7 @@ final class DiscountSplit
         $verteilt = 0;
 
         foreach ($werte as $wert) {
-            $anteil = intdiv($wert * $discountCent, $summe);
+            $anteil = self::share($wert, $discountCent, $summe);
             $anteile[] = $anteil;
             $verteilt += $anteil;
         }
@@ -93,5 +93,20 @@ final class DiscountSplit
         }
 
         return $anteile;
+    }
+
+    private static function share(int $value, int $discount, int $total): int
+    {
+        if ($value <= intdiv(PHP_INT_MAX, $discount)) {
+            return intdiv($value * $discount, $total);
+        }
+
+        // Long division in base 65536. Carry the remainder into the low
+        // digit before rounding. Even twice the uint32 limit fits times 65536.
+        $base = 65_536;
+        $high = $value * intdiv($discount, $base);
+        $low = ($high % $total) * $base + $value * ($discount % $base);
+
+        return intdiv($high, $total) * $base + intdiv($low, $total);
     }
 }

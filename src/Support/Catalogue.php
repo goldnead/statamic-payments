@@ -251,4 +251,21 @@ class Catalogue
             'name' => (string) Arr::get($product, 'name', $handle),
         ];
     }
+
+    /** @param  array<string, mixed>  $product */
+    public function requiresShipping(array $product): bool
+    {
+        if (($product['type'] ?? null) === 'physical') {
+            return true;
+        }
+
+        // Offers exposes the lead product's type and a flat list of bundle handles.
+        foreach ($product['products'] ?? [] as $handle) {
+            if (($this->find($handle)['type'] ?? null) === 'physical') {
+                return true;
+            }
+        }
+
+        return false;
+    }
 }

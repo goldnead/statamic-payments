@@ -318,7 +318,7 @@ class Subscriptions
      *
      * @throws \InvalidArgumentException wenn $details etwas enthält, das dem Paket gehört
      */
-    public function start(string|array $products, array $buyer = [], ?string $returnUrl = null, array|PaymentDetails $details = [], ?Discount $discount = null): ?CheckoutResult
+    public function start(string|array $products, array $buyer = [], ?string $returnUrl = null, array|PaymentDetails $details = [], ?Discount $discount = null, ?Shipping $shipping = null): ?CheckoutResult
     {
         $details = PaymentDetails::from($details);
 
@@ -334,11 +334,10 @@ class Subscriptions
             return null;
         }
 
-        // Die Länderregel (statamic-offers O3), vor allem anderen. Die Kasse
-        // fragt sie auch, hier ist sie billiger: noch ist nichts vorbereitet.
+        // With shipping, only Checkout knows which lines use the delivery country.
         $this->refusal = null;
 
-        if (! Checkout::soldIn(array_map('strval', (array) $products), $buyer['country'] ?? null)) {
+        if ($shipping === null && ! Checkout::soldIn(array_map('strval', (array) $products), $buyer['country'] ?? null)) {
             $this->refusal = CheckoutGuard::message('country');
 
             return null;
@@ -382,6 +381,7 @@ class Subscriptions
                     'trial_days' => $plan['trial_days'],
                 ],
             ]),
+            $shipping,
         );
     }
 

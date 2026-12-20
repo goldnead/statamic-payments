@@ -29,6 +29,25 @@ class ShippingAddressTest extends TestCase
     ];
 
     #[Test]
+    public function long_fields_and_control_characters_fail_before_payment(): void
+    {
+        foreach ([
+            'name' => 100, 'company' => 100, 'city' => 100, 'line1' => 191,
+            'line2' => 191, 'postal_code' => 20, 'country' => 2,
+        ] as $field => $limit) {
+            foreach ([str_repeat('ü', $limit + 1), "Tor\nHaus", "DE\t", "A\0B", "A\u{2028}B"] as $value) {
+                try {
+                    app(Checkout::class)->start('noten-paket', details: ['shipping_address' => [$field => $value] + self::ADDRESS]);
+                    $this->fail("Invalid $field accepted");
+                } catch (InvalidArgumentException) {
+                    $this->assertSame(0, Payment::count());
+                }
+            }
+        }
+        $this->assertSame(0, $this->gateway->created);
+    }
+
+    #[Test]
     public function shipping_is_separate_from_invoice_fields_and_visible_in_cp_and_portal(): void
     {
         Event::fake([PaymentPaid::class]);

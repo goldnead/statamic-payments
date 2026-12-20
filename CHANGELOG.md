@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.33.0 — 2026-12-20
+
+### Added
+
+- Checkout accepts a separate `shipping_address` in `PaymentDetails`. Supply `name` or `company`, `line1`, optional `line2`, `postal_code`, `city` and a two-letter `country`. The address stays in `meta.shipping_address` alongside the billing address. Both appear in the Control Panel and customer portal. Mollie receives `shippingAddress` and Stripe receives `payment_intent_data.shipping`, including when collecting a mandate.
+- `Checkout::start()` and `Subscriptions::start()` accept a trailing `Support\Shipping` quote from the shop (method, label, amount in cents, `requiresAddress`). Even free collection gets its own `PaymentItem` with `kind=shipping` and quantity one. Stripe and Mollie charge the discounted basket plus shipping once. Shipping receives no discount and grants no access. Set `requiresAddress` to false for collection to discard the delivery address.
+- `WithdrawalConfirmed` carries the confirmed withdrawal and the matched payment, which can be null. If a listener throws, repeating confirmation retries the event without resending either email.
+- The Control Panel payment detail page lets staff refund individual quantities, including shipping, on paid Stripe and Mollie orders. `RefundLines` calculates the remaining amounts after discounts and earlier refunds. Staff review the total and confirm within ten minutes. `RefundRequests` checks the provider's refund history before submitting and blocks further submissions while a refund is pending.
+- `Refunds::record()` accepts an optional fourth argument, `$lines`. Each entry in `payment_refunds.lines` and `PaymentRefunded::$lines` gives the `payment_item_id`, `quantity` and `amount_cent`. Refunds made in the provider dashboard have no allocation (`null`), so the CP cannot offer further line refunds on that payment.
+
+### Changed
+
+- Products marked `type: physical`, including those in bundles, require a shipping quote. Checkout checks their availability against the delivery country when present. One-click follow-ups refuse physical goods. Resuming checkout keeps the address and quote but refuses a changed basket or price.
+- `Withdrawals` now counts `withdrawal.days` from the receipt date supplied by `Contracts\GoodsReceipt::receivedAt(Payment $payment)`. Bind the contract in the container to supply that date. For goods and mixed baskets without a receipt date the merchant sees no deadline hint. The consent hint (`right_expired_hint`) now requires an entirely digital order.
+- Refunds are booked when Stripe reports `succeeded` or Mollie reports `refunded`. If the provider later reports a booked refund as failed or cancelled, `Refunds` adjusts the refunded total and dispatches `RefundReversed` with the payment, reference, amount in cents and any line allocation.
+
+### Fixed
+
+- `Checkout::resume()` preserves `meta.subscription_intent` on instalment offers so paying the resumed checkout schedules the remaining charges. It refuses to resume if mandate collection is unavailable or the original schedule has changed.
+- When a full Stripe refund arrives before fulfilment, the later payment notification records the payment without granting access or triggering invoice listeners.
+
+### Upgrading
+
+- Run `php artisan migrate` for `2026_12_20_140000_add_payment_refund_lines.php`, `2026_12_20_150000_add_withdrawal_event_pending.php` and `2026_12_20_160000_track_refund_delivery_and_reversal.php`. No new config key.
+- Add `refund.updated` and `refund.failed` to your Stripe webhook so pending refunds can settle and failed requests can be released.
+- Grant `refund payments` to staff who may issue refunds in the CP. On multi-brand sites the active brand must own the payment.
+- The `shipping:` prefix is now reserved for shipping lines. Rename any product handles that use it.
+
 ## 1.32.0 — 2026-11-18
 
 ### Added

@@ -6,6 +6,7 @@
 
 - Stripe: a full refund that reached the site before the order was fulfilled and then failed at Stripe left the buyer without the order. The money stayed with the shop, but nothing was delivered. The event about the failed refund now fulfils the payment. If Stripe cannot confirm it, the event is left for redelivery.
 - Stripe: a refund event that could not be handled gives its claim back, so the redelivery and the Resend button work. A refund that cannot be read, or that has an unknown status, is left for redelivery. Before, it was dropped.
+- A full refund that fails after delivery leaves the access withdrawn, as before, but now says so in the log. Restoring it is a human decision.
 - A second refund announced while a failed one still filled the payment was booked with too little, down to zero. The missing part is booked as soon as the first one is reversed.
 - A refund or chargeback booked while an order was being fulfilled could leave the access open for good. The check and the grant now share one transaction that holds the payment row.
 - A paid cycle whose access could not be renewed was only logged. It now stays on the payment as `meta.renewal_pending`, and `payments:agreement-catch-up` renews it. A cycle is claimed, counted and noted in one transaction.

@@ -57,6 +57,7 @@ class Refunds
             $amount = min($booking->booked_cent ?? $booking->amount_cent, max(0, $fresh->refunded_cent - $other));
             $meta = $this->withReferences($fresh);
             $meta['refunds'] = array_values(array_diff($meta['refunds'], [$refund['id']]));
+            $wasFull = $fresh->refunded_cent >= $fresh->amount_cent;
             $remaining = $fresh->refunded_cent - $amount;
             $fresh->forceFill([
                 'meta' => $meta,
@@ -70,6 +71,15 @@ class Refunds
             }
 
             $this->bookHidden($payment);
+
+            // Restoring access is a human decision, as after a won dispute. Said
+            // once, because only this delivery finds the booking.
+            if ($amount > 0 && $wasFull && $fresh->isFulfilled() && $fresh->refresh()->refunded_cent < $fresh->amount_cent) {
+                Log::warning('statamic-payments: a full refund failed after delivery. The money stayed here, but access withdrawn for it is still withdrawn.', [
+                    'payment_id' => $payment->id,
+                    'refund' => $refund['id'],
+                ]);
+            }
         });
     }
 

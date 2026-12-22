@@ -623,6 +623,9 @@ cancelled subscription keeps its paid period, because it *was* paid for; a refun
 fact. A **partial** refund leaves access alone: half the money back is not half a course, and there
 is no honest way to withdraw half an access.
 
+If a full refund **fails after the order was delivered**, the access stays withdrawn. Restoring it is
+a human decision, as after a won dispute. The log says so once, with the payment and the refund.
+
 ## Chargebacks
 
 A chargeback is not a refund, and it does not go in `refunded_cent`. A refund is a decision

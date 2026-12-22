@@ -20,6 +20,7 @@ use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Testing\TestResponse;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
@@ -240,6 +241,37 @@ class StripeFailedRefundFulfilmentTest extends TestCase
         $this->pay('evt_paid_again')->assertOk();
 
         $this->assertFulfilledOnce();
+    }
+
+    /** The access went with the refund, the refund came back. Restoring it is a person's call, so somebody has to be told. */
+    #[Test]
+    public function a_failed_full_refund_after_delivery_says_that_the_access_is_still_withdrawn(): void
+    {
+        $this->pay()->assertOk();
+        $this->refund('re_1')->assertOk();
+        $this->assertNotNull(Entitlement::first()->revoked_at);
+
+        Log::spy();
+        $this->refund('re_1', 'failed')->assertOk();
+        $this->refund('re_1', 'failed', event: 'evt_other')->assertOk();
+
+        $this->assertSame(0, $this->payment->fresh()->refunded_cent);
+        $this->assertNotNull(Entitlement::first()->revoked_at);
+        Log::shouldHaveReceived('warning')->once()->withArgs(fn ($message, $context = []) => str_contains($message, 'still withdrawn')
+            && $context === ['payment_id' => $this->payment->id, 'refund' => 're_1']);
+    }
+
+    #[Test]
+    public function a_failed_partial_refund_withdrew_nothing_and_says_nothing(): void
+    {
+        $this->pay()->assertOk();
+        $this->refund('re_1', amount: 900)->assertOk();
+
+        Log::spy();
+        $this->refund('re_1', 'failed', 900)->assertOk();
+
+        $this->assertNull(Entitlement::first()->revoked_at);
+        Log::shouldNotHaveReceived('warning');
     }
 
     #[Test]

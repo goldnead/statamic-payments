@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.35.1 — 2026-12-22
+
+### Fixed
+
+- Stripe: a site whose payment numbers start again (a database set up anew on the same Stripe account) could send a buyer to an old checkout, already paid, within 24 hours of an identical order. The `Idempotency-Key` is now random per payment and kept with the request.
+
+### Upgrading
+
+- No migration, no new config key.
+
 ## 1.35.0 — 2026-12-22
 
 ### Added

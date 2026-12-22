@@ -489,6 +489,10 @@ class Checkout
             if (! isset($meta['provider_request'])) {
                 // The gateway would fill in a name in the language of whoever asks.
                 $payload['description'] = trim($payload['description']) ?: __('statamic-payments::messages.order');
+                // Kept with the request, so it need not be derived from the row.
+                // Payment numbers come back (a new database on the same Stripe
+                // account), and Stripe would hand out the old, paid checkout.
+                $payload['idempotencyKey'] = Str::random(40);
                 $meta['provider_request'] = json_encode($payload, JSON_THROW_ON_ERROR);
                 $current->forceFill(['meta' => $meta])->save();
             }

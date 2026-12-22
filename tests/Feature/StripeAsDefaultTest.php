@@ -172,6 +172,24 @@ class StripeAsDefaultTest extends TestCase
     }
 
     #[Test]
+    public function a_payment_number_that_comes_back_is_another_payment(): void
+    {
+        // A database set up anew counts from 1 again, on the same Stripe
+        // account. Stripe would answer with the old checkout, paid long ago.
+        $keys = [];
+
+        foreach ([1, 2] as $run) {
+            $payment = app(Checkout::class)->start('noten-paket', ['email' => 'k@example.com'])->payment;
+            $this->assertSame(1, $payment->id);
+            $keys[] = $this->sent()[1];
+            $payment->items()->delete();
+            Payment::query()->truncate();
+        }
+
+        $this->assertNotSame($keys[0], $keys[1]);
+    }
+
+    #[Test]
     public function false_is_not_mollie(): void
     {
         config(['statamic-payments.provider' => false]);

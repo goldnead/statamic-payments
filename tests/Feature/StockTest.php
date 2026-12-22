@@ -455,6 +455,22 @@ class StockTest extends TestCase
     }
 
     #[Test]
+    public function an_attempt_refused_at_the_door_leaves_the_earlier_checkout_open(): void
+    {
+        $buyer = ['email' => 'buyer@example.org'];
+        $earlier = $this->stripeOrder($buyer);
+        $this->travel(Checkout::REUSE_MINUTES + 1)->minutes();
+
+        config(['statamic-payments.protection.blocklist.emails' => ['buyer@example.org']]);
+        $this->assertNull($this->checkout->start('cd', $buyer, shipping: $this->pickup, replaces: [$earlier]));
+        $this->assertSame('open', $this->session['status']);
+        $this->assertSame($earlier->id, $this->stock->held());
+
+        // Only the door kept it: past the door it would have been closed.
+        $this->assertTrue($this->checkout->close($earlier));
+    }
+
+    #[Test]
     public function closing_an_open_checkout_ends_it_at_stripe_and_frees_the_last_unit(): void
     {
         $payment = $this->stripeOrder();

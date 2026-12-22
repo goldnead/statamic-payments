@@ -22,6 +22,7 @@
 ### Upgrading
 
 - No migration, no new config key. `renewal_pending` and `agreement_pending` are reserved metadata keys.
+- With statamic-entitlements, update to 1.8.4 or later first. Access is now granted inside a transaction, and older versions send `EntitlementGranted` before it is committed. A job queued by a listener could then miss the grant.
 - Schedule `payments:agreement-catch-up`. Nothing does it for you: without it an open renewal stays open, paid and without the access. See "Catching up what stayed open" in the README, also for the last instalment of a plan.
 
 ## 1.35.1 — 2026-12-22

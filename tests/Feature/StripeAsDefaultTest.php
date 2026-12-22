@@ -4,11 +4,15 @@ namespace Goldnead\StatamicPayments\Tests\Feature;
 
 use Goldnead\StatamicPayments\Contracts\PaymentGateway;
 use Goldnead\StatamicPayments\Models\Payment;
+use Goldnead\StatamicPayments\ServiceProvider;
 use Goldnead\StatamicPayments\Support\Checkout;
 use Goldnead\StatamicPayments\Support\Gateways;
 use Goldnead\StatamicPayments\Tests\Support\FakeGateway;
 use Goldnead\StatamicPayments\Tests\TestCase;
+use Illuminate\Contracts\Cache\Lock;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
+use Mockery;
 use PHPUnit\Framework\Attributes\Test;
 
 /** A site that sells through Stripe, switched on by the setting alone. */
@@ -95,5 +99,41 @@ class StripeAsDefaultTest extends TestCase
 
         $this->assertTrue($payment->fresh()->isPaid());
         Http::assertNothingSent();
+    }
+
+    #[Test]
+    public function a_second_request_waits_and_gets_the_first_checkout(): void
+    {
+        $payment = app(Checkout::class)->start('noten-paket', ['email' => 'k@example.com'])->payment;
+        $meta = $payment->meta;
+        $payment->forceFill(['meta' => []])->save();
+        config(['statamic-payments.checkout.wait_ms' => 0]);
+
+        // The first request answers while the second one waits for the lock.
+        Cache::shouldReceive('lock')->once()->andReturn($lock = Mockery::mock(Lock::class));
+        $lock->shouldReceive('block')->once()->andReturnUsing(function (int $seconds, callable $then) use ($payment, $meta) {
+            Payment::query()->whereKey($payment->id)->update(['meta' => json_encode($meta)]);
+
+            // Handed in before the wait; what counts is the row afterwards.
+            return $then();
+        });
+
+        // The door counts attempts in the cache, which is a double here.
+        config(['statamic-payments.protection.rate_limit.enabled' => false]);
+
+        $second = app(Checkout::class)->start('noten-paket', ['email' => 'k@example.com']);
+
+        $this->assertSame($payment->id, $second->payment->id);
+        $this->assertSame('https://checkout.stripe.com/cs_1', $second->checkoutUrl);
+        Http::assertSentCount(1);
+    }
+
+    #[Test]
+    public function a_binding_made_before_the_addon_boots_stays(): void
+    {
+        $this->app->bind(PaymentGateway::class, FakeGateway::class);
+        (new ServiceProvider($this->app))->register();
+
+        $this->assertInstanceOf(FakeGateway::class, app(PaymentGateway::class));
     }
 }

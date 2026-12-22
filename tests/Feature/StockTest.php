@@ -368,7 +368,7 @@ class StockTest extends TestCase
             $this->order();
             $this->fail();
         } catch (\RuntimeException) {
-            Http::assertSent(fn ($request) => ! $request->hasHeader('Idempotency-Key'));
+            Http::assertSent(fn ($request) => $request->hasHeader('Idempotency-Key'));
         }
 
         $payment = Payment::sole();

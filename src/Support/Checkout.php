@@ -9,6 +9,7 @@ use Goldnead\StatamicPayments\Models\PaymentItem;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
@@ -71,6 +72,9 @@ class Checkout
     private function begin(string|array $products, array $buyer, ?string $returnUrl, ?Discount $discount, array|PaymentDetails $details, ?Shipping $shipping, ?Payment $original = null, ?string $cancelUrl = null): ?CheckoutResult
     {
         $this->refusal = null;
+        $cancelUrl = $cancelUrl === null || trim($cancelUrl) === '' || $this->pointsAwayFromHere($cancelUrl)
+            ? null
+            : url(trim($cancelUrl));
 
         if ($shipping?->requiresAddress === false) {
             if (is_array($details)) {
@@ -279,7 +283,7 @@ class Checkout
         // in der Datenbank: von zwei gleichzeitigen Anfragen legt genau eine die
         // Zeile an, die andere findet sie. Ein eindeutiger Index statt einer
         // Sperre, weil `lockForUpdate()` unter SQLite nichts tut.
-        $checkoutKey = $this->checkoutKey($lines, $buyer, $total, $discount, $returnUrl, $details);
+        $checkoutKey = $this->checkoutKey($lines, $buyer, $total, $discount, $returnUrl, $details, $cancelUrl);
         if ($checkoutKey !== null && $shipping !== null) {
             // Different methods can have the same price.
             $checkoutKey = hash('sha256', $checkoutKey.$basket.json_encode($shipping, JSON_THROW_ON_ERROR));
@@ -331,6 +335,29 @@ class Checkout
             return $this->free($payment, $returnUrl);
         }
 
+        $open = fn (): CheckoutResult => $this->openAtProvider($payment->fresh() ?? $payment, $lines, $buyer, $details, $returnUrl, $cancelUrl, $reused);
+
+        // Mollie answers a repeated key with the first payment, whatever else
+        // the request says. Stripe refuses a key whose request changed (a new
+        // customer, a differently signed return URL), so two at once would be
+        // two checkouts, and a buyer with both open could pay twice. One at a
+        // time, then. Held longer than Stripe's timeout.
+        return $this->gateway->provider() === 'stripe'
+            ? Cache::lock('statamic-payments:checkout:'.$payment->getKey(), 90)->block(20, $open)
+            : $open();
+    }
+
+    /**
+     * @param  list<array<string, mixed>>  $lines
+     * @param  array<string, mixed>  $buyer
+     */
+    private function openAtProvider(Payment $payment, array $lines, array $buyer, PaymentDetails $details, ?string $returnUrl, ?string $cancelUrl, bool $reused): CheckoutResult
+    {
+        // Whoever held the lock before us may have opened it already.
+        if (is_string($url = $this->checkoutUrlOf($payment))) {
+            return new CheckoutResult($payment, $url);
+        }
+
         $payload = [
             'amount' => [
                 'currency' => $payment->currency,
@@ -340,13 +367,13 @@ class Checkout
             'redirectUrl' => $this->safeReturnUrl($returnUrl, $payment),
             'metadata' => [
                 'payment_id' => $payment->id,
-                'product' => $primary['handle'],
+                'product' => $lines[0]['handle'],
                 'email' => $payment->email,
             ],
         ];
 
-        if (is_string($cancelUrl) && trim($cancelUrl) !== '' && ! $this->pointsAwayFromHere($cancelUrl)) {
-            $payload['cancelUrl'] = url($cancelUrl);
+        if ($cancelUrl !== null) {
+            $payload['cancelUrl'] = $cancelUrl;
         }
 
         if ($address = $details->shipping()) {
@@ -451,7 +478,7 @@ class Checkout
      *
      * @param  list<array<string, mixed>>  $lines
      */
-    protected function checkoutKey(array $lines, array $buyer, int $total, ?Discount $discount, ?string $returnUrl, PaymentDetails $details): ?string
+    protected function checkoutKey(array $lines, array $buyer, int $total, ?Discount $discount, ?string $returnUrl, PaymentDetails $details, ?string $cancelUrl = null): ?string
     {
         $email = mb_strtolower(trim((string) ($buyer['email'] ?? '')));
 
@@ -471,6 +498,7 @@ class Checkout
             ...($discount?->trial ? ['trial'] : []),
             $total,
             $returnUrl,
+            ...($cancelUrl !== null ? ['cancel' => $cancelUrl] : []),
             // What the hosted checkout offers is part of what is being bought.
             PaymentMethods::configured(),
             // Frozen on the row at creation: a corrected country or name is a
@@ -846,6 +874,11 @@ class Checkout
         // Relative path, query or fragment — always this application.
         if (! preg_match('~^[a-zA-Z][a-zA-Z0-9+.-]*:~', $url)) {
             return ! str_starts_with($url, '/') ? true : false;
+        }
+
+        // `javascript://this-host/` carries our host and is still no page.
+        if (! preg_match('~^https?://~i', $url)) {
+            return true;
         }
 
         $host = parse_url($url, PHP_URL_HOST);

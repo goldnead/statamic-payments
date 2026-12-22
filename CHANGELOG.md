@@ -11,11 +11,12 @@
 ### Fixed
 
 - On a site that switched to Stripe, the Mollie webhook asked Stripe about Mollie payments, so renewals and refunds on older Mollie orders were not booked. It now asks Mollie.
-- Stripe Checkout Sessions are created with an `Idempotency-Key`. A repeated request gets the same session instead of a second one.
+- Stripe: two identical orders sent at the same moment could open two payable checkouts for one payment. Only one request per payment now talks to Stripe, and Checkout Sessions carry an `Idempotency-Key`.
+- Return addresses must be `http` or `https`.
 
 ### Upgrading
 
-- No migration. New optional config key `provider`. When switching to Stripe, keep `MOLLIE_KEY` set for existing orders.
+- No migration. New optional config key `provider`. With Stripe the checkout uses cache locks: with several servers, use a shared cache store (Redis, database, Memcached). When switching to Stripe, keep `MOLLIE_KEY` set for existing orders.
 
 ## 1.34.0 — 2026-12-20
 

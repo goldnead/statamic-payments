@@ -487,6 +487,8 @@ class Checkout
             }
 
             if (! isset($meta['provider_request'])) {
+                // The gateway would fill in a name in the language of whoever asks.
+                $payload['description'] = trim($payload['description']) ?: __('statamic-payments::messages.order');
                 $meta['provider_request'] = json_encode($payload, JSON_THROW_ON_ERROR);
                 $current->forceFill(['meta' => $meta])->save();
             }

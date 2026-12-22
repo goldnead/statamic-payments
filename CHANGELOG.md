@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `Checkout::close($payment)` ends an open checkout its buyer came back from and frees the stock it reserved. The provider is asked first: a checkout that was paid meanwhile is fulfilled instead. Stripe closes any open checkout, Mollie only some payment methods. A gateway of your own can implement `ClosesCheckout`.
+
 ### Fixed
 
 - Stripe: a full refund that reached the site before the order was fulfilled and then failed at Stripe left the buyer without the order. The money stayed with the shop, but nothing was delivered. The event about the failed refund now fulfils the payment. If Stripe cannot confirm it, the event is left for redelivery.

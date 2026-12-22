@@ -2,6 +2,7 @@
 
 namespace Goldnead\StatamicPayments\Support;
 
+use Goldnead\StatamicPayments\Contracts\ClosesCheckout;
 use Goldnead\StatamicPayments\Contracts\FollowUpGateway;
 use Goldnead\StatamicPayments\Contracts\PaymentGateway;
 use Goldnead\StatamicPayments\Models\Payment;
@@ -655,6 +656,34 @@ class Checkout
         }
 
         return true;
+    }
+
+    /**
+     * End an open checkout its buyer came back from, and free what it reserved.
+     *
+     * The provider decides, not the caller: it is asked to close the checkout
+     * and then asked what became of it. A buyer who paid in the other tab gets
+     * the order fulfilled here instead of a second payment.
+     *
+     * True when nobody can pay this any more. False when it was paid, or when
+     * the provider does not close it (Mollie only cancels some methods). Then
+     * the stock stays reserved.
+     *
+     * @throws ProviderUnavailable when the provider could not be asked
+     */
+    public function close(Payment $payment): bool
+    {
+        if ($payment->status === Payment::STATUS_OPEN && ! Payment::isPlaceholderProviderId($payment->provider_id)) {
+            $gateway = app(Gateways::class)->for($payment);
+
+            if ($gateway instanceof ClosesCheckout) {
+                $gateway->closeCheckout((string) $payment->provider_id);
+                app()->makeWith(Fulfilment::class, ['gateway' => $gateway])->handle((string) $payment->provider_id);
+                $payment->refresh();
+            }
+        }
+
+        return in_array($payment->status, [Payment::STATUS_FAILED, Payment::STATUS_EXPIRED, Payment::STATUS_CANCELED], true);
     }
 
     /**

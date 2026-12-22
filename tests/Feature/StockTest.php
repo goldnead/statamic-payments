@@ -3,10 +3,12 @@
 namespace Goldnead\StatamicPayments\Tests\Feature;
 
 use Goldnead\StatamicPayments\Contracts\HoldsStock;
+use Goldnead\StatamicPayments\Contracts\PaymentGateway;
 use Goldnead\StatamicPayments\Events\CheckoutAbandoned;
 use Goldnead\StatamicPayments\Events\PaymentFailed;
 use Goldnead\StatamicPayments\Events\PaymentPaid;
 use Goldnead\StatamicPayments\Events\StockUnavailableAfterPayment;
+use Goldnead\StatamicPayments\Gateways\MollieGateway;
 use Goldnead\StatamicPayments\Gateways\StripeGateway;
 use Goldnead\StatamicPayments\Models\Payment;
 use Goldnead\StatamicPayments\Models\PaymentItem;
@@ -17,6 +19,7 @@ use Goldnead\StatamicPayments\Support\Chargebacks;
 use Goldnead\StatamicPayments\Support\Checkout;
 use Goldnead\StatamicPayments\Support\Discount;
 use Goldnead\StatamicPayments\Support\Fulfilment;
+use Goldnead\StatamicPayments\Support\ProviderUnavailable;
 use Goldnead\StatamicPayments\Support\Refunds;
 use Goldnead\StatamicPayments\Support\Shipping;
 use Goldnead\StatamicPayments\Support\Stock;
@@ -25,6 +28,10 @@ use Goldnead\StatamicPayments\Tests\TestCase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
+use Mollie\Api\Fake\MockMollieClient;
+use Mollie\Api\Fake\MockResponse;
+use Mollie\Api\Http\Requests\CancelPaymentRequest;
+use Mollie\Api\Http\Requests\GetPaymentRequest;
 use PHPUnit\Framework\Attributes\Test;
 
 class StockTest extends TestCase
@@ -377,6 +384,121 @@ class StockTest extends TestCase
         app(Abandonment::class)->sweep($payment->created_at->copy()->addMinutes(12));
         $this->assertSame($payment->id, $this->stock->held());
         app(Abandonment::class)->sweep($payment->created_at->copy()->addMinutes(13));
+        $this->assertNull($this->stock->held());
+    }
+
+    /** @var array{status:string, payment_status:string} What Stripe says about the checkout right now. */
+    private array $session = ['status' => 'open', 'payment_status' => 'unpaid'];
+
+    private bool $stripeDown = false;
+
+    private function stripeOrder(): Payment
+    {
+        $this->app->instance(HoldsStock::class, $this->stock);
+        Http::preventStrayRequests();
+        Http::fake(function ($request) {
+            if ($this->stripeDown) {
+                return Http::response([], 503);
+            }
+            if (str_ends_with($request->url(), '/expire')) {
+                if ($this->session['status'] !== 'open') {
+                    return Http::response(['error' => ['message' => 'This session is not open.']], 400);
+                }
+                $this->session['status'] = 'expired';
+            }
+
+            return Http::response(['id' => 'cs_test_1', 'url' => 'https://checkout.stripe.test/1'] + $this->session);
+        });
+        $stripe = new StripeGateway('test', 'https://api.stripe.com');
+        $this->app->instance(PaymentGateway::class, $stripe);
+        $this->checkout = new Checkout($stripe, app(Catalogue::class));
+
+        return $this->order();
+    }
+
+    #[Test]
+    public function closing_an_open_checkout_ends_it_at_stripe_and_frees_the_last_unit(): void
+    {
+        $payment = $this->stripeOrder();
+        $this->assertSame($payment->id, $this->stock->held());
+
+        $this->assertTrue($this->checkout->close($payment));
+
+        Http::assertSent(fn ($request) => $request->method() === 'POST' && str_ends_with($request->url(), '/v1/checkout/sessions/cs_test_1/expire'));
+        $this->assertSame(Payment::STATUS_EXPIRED, $payment->fresh()->status);
+        $this->assertSame('released', $payment->fresh()->stock_status);
+        $this->assertNull($this->stock->held());
+    }
+
+    #[Test]
+    public function closing_a_checkout_that_was_paid_meanwhile_fulfils_it_and_frees_nothing(): void
+    {
+        $payment = $this->stripeOrder();
+        $this->session = ['status' => 'complete', 'payment_status' => 'paid'];
+        Event::fake([PaymentPaid::class]);
+
+        $this->assertFalse($this->checkout->close($payment));
+        $this->assertFalse($this->checkout->close($payment->fresh()));
+
+        Event::assertDispatchedTimes(PaymentPaid::class, 1);
+        $this->assertTrue($payment->fresh()->isPaid());
+        $this->assertSame('committed', $payment->fresh()->stock_status);
+        $this->assertSame(1, $this->stock->commits);
+    }
+
+    #[Test]
+    public function an_outage_while_closing_frees_nothing(): void
+    {
+        $payment = $this->stripeOrder();
+        $this->stripeDown = true;
+
+        try {
+            $this->checkout->close($payment);
+            $this->fail();
+        } catch (ProviderUnavailable) {
+            $this->assertSame($payment->id, $this->stock->held());
+            $this->assertSame(Payment::STATUS_OPEN, $payment->fresh()->status);
+        }
+    }
+
+    #[Test]
+    public function a_checkout_no_gateway_can_close_stays_as_it_is(): void
+    {
+        $this->app->instance(HoldsStock::class, $this->stock);
+        $payment = $this->order();
+
+        $this->assertFalse($this->checkout->close($payment));
+        $this->assertSame($payment->id, $this->stock->held());
+    }
+
+    #[Test]
+    public function mollie_decides_whether_a_checkout_can_be_closed(): void
+    {
+        if (! class_exists(MockMollieClient::class)) {
+            $this->markTestSkipped('Mollie v2 lacks the mock client');
+        }
+        $this->app->instance(HoldsStock::class, $this->stock);
+        $payment = $this->order();
+        $payment->forceFill(['provider' => 'mollie', 'provider_id' => 'tr_example'])->save();
+        $remote = fn (string $status) => MockResponse::ok([
+            'resource' => 'payment', 'id' => 'tr_example', 'mode' => 'test', 'status' => $status,
+            'amount' => ['value' => '10.00', 'currency' => 'EUR'],
+            '_links' => ['self' => ['href' => 'https://api.mollie.com/v2/payments/tr_example', 'type' => 'application/hal+json']],
+        ]);
+
+        // Not cancelable with this method: still payable, so still reserved.
+        $this->app->instance(PaymentGateway::class, new MollieGateway(new MockMollieClient([
+            CancelPaymentRequest::class => MockResponse::error(422, 'Unprocessable Entity', 'The payment cannot be cancelled'),
+            GetPaymentRequest::class => $remote('open'),
+        ])));
+        $this->assertFalse($this->checkout->close($payment));
+        $this->assertSame($payment->id, $this->stock->held());
+
+        $this->app->instance(PaymentGateway::class, new MollieGateway(new MockMollieClient([
+            CancelPaymentRequest::class => $remote('canceled'),
+            GetPaymentRequest::class => $remote('canceled'),
+        ])));
+        $this->assertTrue($this->checkout->close($payment));
         $this->assertNull($this->stock->held());
     }
 

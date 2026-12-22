@@ -7,12 +7,13 @@ use Goldnead\StatamicPayments\Models\Payment;
 use Goldnead\StatamicPayments\ServiceProvider;
 use Goldnead\StatamicPayments\Support\Checkout;
 use Goldnead\StatamicPayments\Support\Gateways;
+use Goldnead\StatamicPayments\Support\ProviderUnavailable;
 use Goldnead\StatamicPayments\Tests\Support\FakeGateway;
 use Goldnead\StatamicPayments\Tests\TestCase;
-use Illuminate\Contracts\Cache\Lock;
-use Illuminate\Support\Facades\Cache;
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\Factory;
 use Illuminate\Support\Facades\Http;
-use Mockery;
+use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\Test;
 
 /** A site that sells through Stripe, switched on by the setting alone. */
@@ -102,30 +103,57 @@ class StripeAsDefaultTest extends TestCase
     }
 
     #[Test]
-    public function a_second_request_waits_and_gets_the_first_checkout(): void
+    public function an_answer_that_got_lost_is_asked_for_again_with_the_same_request(): void
     {
-        $payment = app(Checkout::class)->start('noten-paket', ['email' => 'k@example.com'])->payment;
-        $meta = $payment->meta;
-        $payment->forceFill(['meta' => []])->save();
-        config(['statamic-payments.checkout.wait_ms' => 0]);
+        config([
+            'statamic-payments.checkout.wait_ms' => 0,
+            'statamic-payments.follow_up.collect_mandate' => true,
+            'statamic-payments.thanks.expires_minutes' => 30,
+        ]);
 
-        // The first request answers while the second one waits for the lock.
-        Cache::shouldReceive('lock')->once()->andReturn($lock = Mockery::mock(Lock::class));
-        $lock->shouldReceive('block')->once()->andReturnUsing(function (int $seconds, callable $then) use ($payment, $meta) {
-            Payment::query()->whereKey($payment->id)->update(['meta' => json_encode($meta)]);
+        // Stripe opens the checkout, the line drops. Every attempt creates a new customer.
+        $customers = 0;
+        $sessions = [];
+        Http::swap(new Factory);
+        Http::fake([
+            '*/v1/customers' => function () use (&$customers) {
+                return Http::response(['id' => 'cus_'.++$customers]);
+            },
+            '*/v1/checkout/sessions' => function ($request) use (&$sessions) {
+                $sessions[] = [$request->header('Idempotency-Key')[0], $request->data()];
 
-            // Handed in before the wait; what counts is the row afterwards.
-            return $then();
-        });
+                return count($sessions) === 1
+                    ? throw new ConnectionException('timeout')
+                    : Http::response(['id' => 'cs_1', 'url' => 'https://checkout.stripe.com/cs_1']);
+            },
+        ]);
 
-        // The door counts attempts in the cache, which is a double here.
-        config(['statamic-payments.protection.rate_limit.enabled' => false]);
+        $start = fn () => app(Checkout::class)->start('noten-paket', ['email' => 'k@example.com', 'name' => 'Kim']);
 
-        $second = app(Checkout::class)->start('noten-paket', ['email' => 'k@example.com']);
+        try {
+            $start();
+            $this->fail('The first answer was lost.');
+        } catch (ProviderUnavailable) {
+        }
 
-        $this->assertSame($payment->id, $second->payment->id);
-        $this->assertSame('https://checkout.stripe.com/cs_1', $second->checkoutUrl);
-        Http::assertSentCount(1);
+        $this->travel(1)->minutes();
+        $payment = $start()->payment->fresh();
+
+        $this->assertSame(1, Payment::count());
+        $this->assertSame(2, $customers);
+        $this->assertSame($sessions[0], $sessions[1]);
+        $this->assertSame('cus_1', $sessions[1][1]['customer']);
+        $this->assertSame('cus_1', $payment->customer_reference);
+        $this->assertArrayNotHasKey('provider_request', $payment->meta);
+    }
+
+    #[Test]
+    public function false_is_not_mollie(): void
+    {
+        config(['statamic-payments.provider' => false]);
+
+        $this->expectException(InvalidArgumentException::class);
+        app(PaymentGateway::class);
     }
 
     #[Test]

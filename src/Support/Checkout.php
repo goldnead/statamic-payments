@@ -9,7 +9,6 @@ use Goldnead\StatamicPayments\Models\PaymentItem;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Carbon;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
@@ -335,29 +334,6 @@ class Checkout
             return $this->free($payment, $returnUrl);
         }
 
-        $open = fn (): CheckoutResult => $this->openAtProvider($payment->fresh() ?? $payment, $lines, $buyer, $details, $returnUrl, $cancelUrl, $reused);
-
-        // Mollie answers a repeated key with the first payment, whatever else
-        // the request says. Stripe refuses a key whose request changed (a new
-        // customer, a differently signed return URL), so two at once would be
-        // two checkouts, and a buyer with both open could pay twice. One at a
-        // time, then. Held longer than Stripe's timeout.
-        return $this->gateway->provider() === 'stripe'
-            ? Cache::lock('statamic-payments:checkout:'.$payment->getKey(), 90)->block(20, $open)
-            : $open();
-    }
-
-    /**
-     * @param  list<array<string, mixed>>  $lines
-     * @param  array<string, mixed>  $buyer
-     */
-    private function openAtProvider(Payment $payment, array $lines, array $buyer, PaymentDetails $details, ?string $returnUrl, ?string $cancelUrl, bool $reused): CheckoutResult
-    {
-        // Whoever held the lock before us may have opened it already.
-        if (is_string($url = $this->checkoutUrlOf($payment))) {
-            return new CheckoutResult($payment, $url);
-        }
-
         $payload = [
             'amount' => [
                 'currency' => $payment->currency,
@@ -367,7 +343,7 @@ class Checkout
             'redirectUrl' => $this->safeReturnUrl($returnUrl, $payment),
             'metadata' => [
                 'payment_id' => $payment->id,
-                'product' => $lines[0]['handle'],
+                'product' => $primary['handle'],
                 'email' => $payment->email,
             ],
         ];
@@ -411,7 +387,6 @@ class Checkout
         if (PaymentMethods::canHoldMandate($methods) && ($reference = $this->rememberBuyer($buyer))) {
             $payload['customerId'] = $reference;
             $payload['sequenceType'] = 'first';
-            $payment->forceFill(['customer_reference' => $reference])->save();
 
             // **Von den konfigurierten bleiben nur die, die ein Mandat
             // hinterlassen.** `canHoldMandate()` oben fragt „ist wenigstens
@@ -439,14 +414,22 @@ class Checkout
         // auch wenn die Antwort auf dem Rueckweg verloren ging und neu gefragt wird.
         $payload['idempotencyKey'] = hash('sha256', 'statamic-payments|checkout|'.$payment->getKey());
 
+        if ($this->gateway->provider() === 'stripe') {
+            $payload = $this->freeze($payment, $payload);
+        }
+
+        if (isset($payload['customerId'])) {
+            $payment->forceFill(['customer_reference' => $payload['customerId']])->save();
+        }
+
         try {
             $session = $this->gateway->createPayment($payload);
         } catch (Throwable $e) {
             // Eine wiederverwendete Zeile, deren erste Anfrage inzwischen fertig
             // ist (der Anbieter kann die doppelte Kennung mit 409 abweisen):
             // deren Adresse ist die Antwort, kein Fehler.
-            if ($reused && is_string($url = $this->checkoutUrlOf($payment->fresh() ?? $payment))) {
-                return new CheckoutResult($payment->fresh() ?? $payment, $url);
+            if ($reused && is_string($url = $this->checkoutUrlOf($payment = $this->awaitCheckout($payment)))) {
+                return new CheckoutResult($payment, $url);
             }
 
             throw $e;
@@ -458,13 +441,47 @@ class Checkout
             $current->forceFill([
                 'provider_id' => $session->providerId,
                 'status' => $current->status === Payment::STATUS_INITIATED ? Payment::STATUS_OPEN : $current->status,
-                'meta' => ['checkout_url' => $session->checkoutUrl] + (array) $current->meta,
+                'meta' => ['checkout_url' => $session->checkoutUrl] + Arr::except((array) $current->meta, 'provider_request'),
             ])->save();
 
             return $current;
         });
 
         return new CheckoutResult($payment, $session->checkoutUrl);
+    }
+
+    /**
+     * The first request for this payment, whoever asks again.
+     *
+     * Mollie answers a repeated key with the first payment, whatever else the
+     * request says. Stripe refuses a key whose request changed, and a second
+     * attempt has a new customer and a newly signed return URL. Under a new key
+     * it would open a second checkout, and a buyer with both could pay twice.
+     * So the first request stays on the row until Stripe has answered it.
+     *
+     * Stored as text: MySQL reorders the keys of a JSON object, and Stripe's
+     * key is made from the request as sent.
+     *
+     * @param  array<string, mixed>  $payload
+     * @return array<string, mixed>
+     */
+    private function freeze(Payment $payment, array $payload): array
+    {
+        // Two readers on SQLite, which has no row lock, cannot both write: one
+        // fails as locked and runs again. Hence the attempts.
+        return DB::transaction(function () use ($payment, $payload): array {
+            $current = Payment::query()->lockForUpdate()->findOrFail($payment->getKey());
+            $meta = (array) $current->meta;
+
+            if (! isset($meta['provider_request'])) {
+                $meta['provider_request'] = json_encode($payload, JSON_THROW_ON_ERROR);
+                $current->forceFill(['meta' => $meta])->save();
+            }
+
+            $payment->setRawAttributes($current->getAttributes(), true);
+
+            return json_decode($meta['provider_request'], true, flags: JSON_THROW_ON_ERROR);
+        }, 3);
     }
 
     /** How long an open checkout answers a repeated start with itself. */

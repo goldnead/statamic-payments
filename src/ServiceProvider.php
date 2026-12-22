@@ -77,7 +77,7 @@ class ServiceProvider extends AddonServiceProvider
         // binding in the host, and the tests bind a fake so no test ever needs
         // the network — which is what makes the security properties testable at
         // all.
-        $this->app->bindIf(PaymentGateway::class, fn ($app) => match ($provider = strtolower(trim((string) config('statamic-payments.provider')))) {
+        $this->app->bindIf(PaymentGateway::class, fn ($app) => match ($provider = is_bool($set = config('statamic-payments.provider')) ? var_export($set, true) : strtolower(trim((string) $set))) {
             '', 'mollie' => $app->make(MollieGateway::class),
             'stripe' => $app->make(StripeGateway::class),
             // A typo must not quietly send buyers to the other provider.

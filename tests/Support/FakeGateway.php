@@ -166,8 +166,15 @@ class FakeGateway implements ListsSubscriptions, SubscriptionGateway
     /** @var array<string, string> agreement id => next charge date the provider reports */
     public array $nextPaymentDates = [];
 
+    /** The provider does not say how an agreement is doing, like a 503. */
+    public bool $subscriptionsUnavailable = false;
+
     public function fetchSubscription(string $customerReference, string $subscriptionId): RemoteSubscription
     {
+        if ($this->subscriptionsUnavailable) {
+            throw new ProviderUnavailable('503 while asking for an agreement');
+        }
+
         return new RemoteSubscription(
             providerId: $subscriptionId,
             status: $this->subscriptions[$subscriptionId]['status'] ?? Subscription::STATUS_CANCELLED,

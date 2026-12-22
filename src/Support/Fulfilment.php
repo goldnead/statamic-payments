@@ -7,6 +7,7 @@ use Goldnead\StatamicPayments\Contracts\PaymentGateway;
 use Goldnead\StatamicPayments\Events\PaymentFailed;
 use Goldnead\StatamicPayments\Events\PaymentPaid;
 use Goldnead\StatamicPayments\Events\SubscriptionCycleFailed;
+use Goldnead\StatamicPayments\Integrations\EntitlementsBridge;
 use Goldnead\StatamicPayments\Models\Payment;
 use Goldnead\StatamicPayments\Models\PaymentItem;
 use Goldnead\StatamicPayments\Models\Subscription;
@@ -36,7 +37,23 @@ use Throwable;
  */
 class Fulfilment
 {
+    private bool $onlyFulfil = false;
+
     public function __construct(protected PaymentGateway $gateway) {}
+
+    /**
+     * Fulfil or change nothing.
+     *
+     * For a payment already known to be paid that a refund held back. An answer
+     * other than `paid` is unclear there, not a failed payment: written to the
+     * row, the redelivery would no longer recognise it as waiting.
+     */
+    public function onlyFulfil(): static
+    {
+        $this->onlyFulfil = true;
+
+        return $this;
+    }
 
     /**
      * @param  bool  $announcedFailure  whether the provider's own event said this charge failed
@@ -135,7 +152,7 @@ class Fulfilment
         }
 
         if (! $remote || ! $remote->isPaid()) {
-            if ($remote) {
+            if ($remote && ! $this->onlyFulfil) {
                 $this->recordUnpaid($payment, $remote);
                 $this->announceFailedCycle($payment, $remote, $announcedFailure);
             }
@@ -654,7 +671,7 @@ class Fulfilment
         ));
     }
 
-    protected function fulfilOnce(Payment $payment, RemotePayment $remote): Payment
+    protected function fulfilOnce(Payment $payment, RemotePayment $remote, bool $retry = true): Payment
     {
         // The claim is staked in the database, not in PHP. A read-then-write
         // ("is it fulfilled? no, then fulfil") loses to a second request that
@@ -690,7 +707,20 @@ class Fulfilment
                 ->whereColumn('refunded_cent', '>=', 'amount_cent')
                 ->update(['status' => Payment::STATUS_PAID, 'paid_at' => $payment->paid_at ?? now()]);
 
-            return $payment->fresh() ?? $payment;
+            $payment = $payment->fresh() ?? $payment;
+
+            if ($payment->fulfilled_at || $payment->refunded_cent >= $payment->amount_cent) {
+                return $payment;
+            }
+        }
+
+        // The refund that blocked the claim failed in the meantime. Its own
+        // event saw a payment that was not paid yet and left it alone, so this
+        // delivery tries once more. Decided on the row, not on the number of
+        // changed rows: MySQL can report 0 for a match that changes nothing.
+        if ($claimed === 0 && $retry && ! $payment->fulfilled_at && $payment->charged_back_at === null
+            && $payment->refunded_cent < $payment->amount_cent) {
+            return $this->fulfilOnce($payment, $remote, false);
         }
 
         if ($claimed === 0) {
@@ -903,6 +933,31 @@ class Fulfilment
 
             $this->markAgreementPending($payment, $e);
         }
+    }
+
+    /**
+     * Alles nachholen, was an dieser Zahlung als offen vermerkt ist: den
+     * Abo-Schritt (`agreement_pending`), dann die Verlaengerung des Zugangs
+     * (`renewal_pending`). Eines haelt das andere nicht auf.
+     *
+     * @return bool true, wenn danach nichts mehr offen ist
+     */
+    public function catchUp(Payment $payment): bool
+    {
+        $agreement = ! isset($payment->meta['agreement_pending']) || $this->catchUpAgreement($payment);
+
+        try {
+            $renewal = Brands::runFor($payment->brand_id, fn () => app(EntitlementsBridge::class)->catchUpRenewal($payment));
+        } catch (Throwable $e) {
+            Log::error('statamic-payments: catching up a renewal failed again; the marker stays.', [
+                'payment_id' => $payment->getKey(),
+                'exception' => $e,
+            ]);
+
+            $renewal = false;
+        }
+
+        return $agreement && $renewal;
     }
 
     /**

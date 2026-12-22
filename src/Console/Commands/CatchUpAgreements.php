@@ -15,6 +15,9 @@ use Illuminate\Console\Command;
  * steht `meta.agreement_pending`. Ohne diesen Befehl wuerde eine Ratenzahlung
  * nie zu Ende gezaehlt und ein Abo nie angelegt, und niemand merkte es.
  *
+ * Dasselbe fuer `meta.renewal_pending`: die Rate ist gezaehlt, aber der Zugang
+ * wurde nicht verlaengert. Nachgeholt wird dann nur die Verlaengerung.
+ *
  * Wiederholbar: es laeuft nur der gescheiterte Schritt, keine Auslieferung.
  * `--dry-run` zeigt die betroffenen Zahlungen, ohne etwas zu tun.
  */
@@ -22,12 +25,12 @@ class CatchUpAgreements extends Command
 {
     protected $signature = 'payments:agreement-catch-up {--dry-run : Nur zeigen, nichts nachziehen}';
 
-    protected $description = 'Den Abo-Schritt von Zahlungen nachholen, die meta.agreement_pending tragen.';
+    protected $description = 'Den Abo-Schritt von Zahlungen nachholen, die meta.agreement_pending oder meta.renewal_pending tragen.';
 
     public function handle(Fulfilment $fulfilment): int
     {
         $offen = Payment::query()
-            ->whereNotNull('meta->agreement_pending')
+            ->where(fn ($q) => $q->whereNotNull('meta->agreement_pending')->orWhereNotNull('meta->renewal_pending'))
             ->orderBy('id');
 
         $anzahl = (clone $offen)->count();
@@ -41,13 +44,17 @@ class CatchUpAgreements extends Command
         if ($this->option('dry-run')) {
             $this->table(
                 ['Zahlung', 'Anbieter-ID', 'seit', 'Versuche', 'Fehler'],
-                (clone $offen)->get()->map(fn (Payment $p): array => [
-                    $p->getKey(),
-                    $p->provider_id,
-                    $p->meta['agreement_pending']['since'] ?? '',
-                    $p->meta['agreement_pending']['attempts'] ?? '',
-                    $p->meta['agreement_pending']['error'] ?? '',
-                ])->all(),
+                (clone $offen)->get()->map(function (Payment $p): array {
+                    $marker = $p->meta['agreement_pending'] ?? $p->meta['renewal_pending'] ?? [];
+
+                    return [
+                        $p->getKey(),
+                        $p->provider_id,
+                        $marker['since'] ?? '',
+                        $marker['attempts'] ?? '',
+                        $marker['error'] ?? '',
+                    ];
+                })->all(),
             );
 
             $this->components->info($anzahl.' Zahlung(en) warten. Ohne --dry-run wird nachgezogen.');
@@ -60,7 +67,7 @@ class CatchUpAgreements extends Command
 
         (clone $offen)->chunkById(100, function ($zahlungen) use ($fulfilment, &$nachgezogen, &$gescheitert): void {
             foreach ($zahlungen as $zahlung) {
-                if ($fulfilment->catchUpAgreement($zahlung)) {
+                if ($fulfilment->catchUp($zahlung)) {
                     $nachgezogen++;
                 } else {
                     $gescheitert[] = $zahlung->getKey();

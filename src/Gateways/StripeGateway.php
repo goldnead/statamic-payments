@@ -111,7 +111,7 @@ class StripeGateway implements ListsSubscriptions, PausesSubscriptions, ReadsCar
         $form = [
             'mode' => 'payment',
             'success_url' => (string) ($payload['redirectUrl'] ?? ''),
-            'cancel_url' => (string) ($payload['redirectUrl'] ?? ''),
+            'cancel_url' => (string) ($payload['cancelUrl'] ?? $payload['redirectUrl'] ?? ''),
             'line_items' => [[
                 'quantity' => 1,
                 'price_data' => [
@@ -128,6 +128,10 @@ class StripeGateway implements ListsSubscriptions, PausesSubscriptions, ReadsCar
 
         if (is_string($payload['customerId'] ?? null) && $payload['customerId'] !== '') {
             $form['customer'] = $payload['customerId'];
+        } elseif (filter_var($email = $payload['metadata']['email'] ?? null, FILTER_VALIDATE_EMAIL)) {
+            // Typed once at our checkout already. Validated, because Stripe
+            // refuses the whole session over an address it does not like.
+            $form['customer_email'] = $email;
         }
 
         if (is_array($shipping = $payload['shippingAddress'] ?? null)) {
@@ -153,7 +157,14 @@ class StripeGateway implements ListsSubscriptions, PausesSubscriptions, ReadsCar
             $form['payment_intent_data']['setup_future_usage'] = 'off_session';
         }
 
-        $session = $this->post('/v1/checkout/sessions', $form);
+        // The same request gets the same session back. The form is part of the
+        // key because Stripe answers 400 when a key returns with a different
+        // body, and a signed return URL differs from one attempt to the next.
+        $key = is_string($payload['idempotencyKey'] ?? null)
+            ? hash('sha256', $payload['idempotencyKey'].json_encode($form))
+            : null;
+
+        $session = $this->post('/v1/checkout/sessions', $form, $key);
 
         $url = (string) ($session['url'] ?? '');
 

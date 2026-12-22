@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.35.0 — 2026-12-22
+
+### Added
+
+- `STATAMIC_PAYMENTS_PROVIDER=stripe` makes Stripe the provider for new payments. No service provider code is needed any more. The default stays `mollie`. An unknown value throws instead of falling back. A `PaymentGateway` binding of the site's own still wins.
+- `Checkout::start()` accepts a trailing `$cancelUrl`: where a buyer lands who turns back at Mollie or Stripe without paying. Addresses off this site are ignored. Without it, nothing changes.
+- Stripe's payment page is prefilled with the email address from the checkout.
+
+### Fixed
+
+- On a site that switched to Stripe, the Mollie webhook asked Stripe about Mollie payments, so renewals and refunds on older Mollie orders were not booked. It now asks Mollie.
+- Stripe Checkout Sessions are created with an `Idempotency-Key`. A repeated request gets the same session instead of a second one.
+
+### Upgrading
+
+- No migration. New optional config key `provider`. When switching to Stripe, keep `MOLLIE_KEY` set for existing orders.
+
 ## 1.34.0 — 2026-12-20
 
 ### Added

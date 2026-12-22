@@ -57,15 +57,18 @@ class Checkout
      *                                                        Strecke an *diese* Zahlung heften will: `meta`, `country`. Siehe
      *                                                        {@see PaymentDetails}. Steht in derselben Transaktion wie die Zahlung
      *                                                        selbst und damit fest, bevor der Anbieter etwas davon weiß.
+     * @param  string|null  $cancelUrl  Where a buyer lands who turns back at the
+     *                                  provider without paying, usually the page the order button is on. Null
+     *                                  sends them to the return URL. An address off this site is ignored.
      *
      * @throws \InvalidArgumentException wenn $details etwas enthält, das dem Paket gehört
      */
-    public function start(string|array $products, array $buyer = [], ?string $returnUrl = null, ?Discount $discount = null, array|PaymentDetails $details = [], ?Shipping $shipping = null): ?CheckoutResult
+    public function start(string|array $products, array $buyer = [], ?string $returnUrl = null, ?Discount $discount = null, array|PaymentDetails $details = [], ?Shipping $shipping = null, ?string $cancelUrl = null): ?CheckoutResult
     {
-        return $this->begin($products, $buyer, $returnUrl, $discount, $details, $shipping);
+        return $this->begin($products, $buyer, $returnUrl, $discount, $details, $shipping, cancelUrl: $cancelUrl);
     }
 
-    private function begin(string|array $products, array $buyer, ?string $returnUrl, ?Discount $discount, array|PaymentDetails $details, ?Shipping $shipping, ?Payment $original = null): ?CheckoutResult
+    private function begin(string|array $products, array $buyer, ?string $returnUrl, ?Discount $discount, array|PaymentDetails $details, ?Shipping $shipping, ?Payment $original = null, ?string $cancelUrl = null): ?CheckoutResult
     {
         $this->refusal = null;
 
@@ -341,6 +344,10 @@ class Checkout
                 'email' => $payment->email,
             ],
         ];
+
+        if (is_string($cancelUrl) && trim($cancelUrl) !== '' && ! $this->pointsAwayFromHere($cancelUrl)) {
+            $payload['cancelUrl'] = url($cancelUrl);
+        }
 
         if ($address = $details->shipping()) {
             [$first, $last] = array_pad(explode(' ', $address['name'] ?? '', 2), 2, null);

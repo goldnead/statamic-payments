@@ -61,15 +61,22 @@ class Checkout
      * @param  string|null  $cancelUrl  Where a buyer lands who turns back at the
      *                                  provider without paying, usually the page the order button is on. Null
      *                                  sends them to the return URL. An address off this site is ignored.
+     * @param  iterable<Payment>  $replaces  What this buyer started earlier for
+     *                                       the same cart and has not paid. It is closed (see {@see self::close()})
+     *                                       before a new payment starts. One that turns out to be paid refuses the
+     *                                       start, so nobody pays twice. A repeated order the provider keeps open
+     *                                       leads back to its checkout.
      *
      * @throws \InvalidArgumentException wenn $details etwas enthält, das dem Paket gehört
+     * @throws ProviderUnavailable when the provider could not be asked about `$replaces`
      */
-    public function start(string|array $products, array $buyer = [], ?string $returnUrl = null, ?Discount $discount = null, array|PaymentDetails $details = [], ?Shipping $shipping = null, ?string $cancelUrl = null): ?CheckoutResult
+    public function start(string|array $products, array $buyer = [], ?string $returnUrl = null, ?Discount $discount = null, array|PaymentDetails $details = [], ?Shipping $shipping = null, ?string $cancelUrl = null, iterable $replaces = []): ?CheckoutResult
     {
-        return $this->begin($products, $buyer, $returnUrl, $discount, $details, $shipping, cancelUrl: $cancelUrl);
+        return $this->begin($products, $buyer, $returnUrl, $discount, $details, $shipping, cancelUrl: $cancelUrl, replaces: $replaces);
     }
 
-    private function begin(string|array $products, array $buyer, ?string $returnUrl, ?Discount $discount, array|PaymentDetails $details, ?Shipping $shipping, ?Payment $original = null, ?string $cancelUrl = null): ?CheckoutResult
+    /** @param  iterable<Payment>  $replaces */
+    private function begin(string|array $products, array $buyer, ?string $returnUrl, ?Discount $discount, array|PaymentDetails $details, ?Shipping $shipping, ?Payment $original = null, ?string $cancelUrl = null, iterable $replaces = []): ?CheckoutResult
     {
         $this->refusal = null;
         $cancelUrl = $cancelUrl === null || trim($cancelUrl) === '' || $this->pointsAwayFromHere($cancelUrl)
@@ -291,6 +298,38 @@ class Checkout
         $payment = $checkoutKey !== null ? $this->reusableCheckout($checkoutKey, Stock::required($lines)) : null;
         $reused = $payment !== null;
 
+        // One order, one payment: what this buyer left open ends before a new
+        // one starts. Behind the door, so a refused attempt ends nothing.
+        $kept = false;
+        foreach ($reused ? [] : $replaces as $earlier) {
+            // Read first: closing reloads the row, and an old one has let go of its key.
+            $same = $checkoutKey !== null && $earlier->checkout_key === $checkoutKey
+                && (! Stock::required($lines) || $earlier->stock_status === 'held');
+
+            if ($this->close($earlier)) {
+                continue;
+            }
+
+            // Stripe closes whatever can still be paid. What it keeps open was
+            // submitted and is settling, a direct debit for example.
+            $settling = $same && $earlier->status === Payment::STATUS_OPEN && $earlier->provider === 'stripe';
+
+            if ($settling || $earlier->isPaid()) {
+                $this->refusal = CheckoutGuard::message($settling ? 'still_open' : 'already_paid');
+
+                return null;
+            }
+
+            $kept = true;
+
+            // Still payable, or the provider's answer got lost: the same order
+            // goes back there instead of becoming a second payment.
+            if ($same) {
+                $payment = $earlier;
+                $reused = true;
+            }
+        }
+
         if ($payment === null) {
             try {
                 try {
@@ -303,7 +342,7 @@ class Checkout
                     $payment ??= $build(null);
                 }
             } catch (InsufficientStock) {
-                $this->refusal = CheckoutGuard::message('stock');
+                $this->refusal = CheckoutGuard::message($kept ? 'still_open' : 'stock');
 
                 return null;
             }

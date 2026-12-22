@@ -17,6 +17,7 @@ use Goldnead\StatamicPayments\Support\Abandonment;
 use Goldnead\StatamicPayments\Support\Catalogue;
 use Goldnead\StatamicPayments\Support\Chargebacks;
 use Goldnead\StatamicPayments\Support\Checkout;
+use Goldnead\StatamicPayments\Support\CheckoutGuard;
 use Goldnead\StatamicPayments\Support\Discount;
 use Goldnead\StatamicPayments\Support\Fulfilment;
 use Goldnead\StatamicPayments\Support\ProviderUnavailable;
@@ -32,6 +33,7 @@ use Mollie\Api\Fake\MockMollieClient;
 use Mollie\Api\Fake\MockResponse;
 use Mollie\Api\Http\Requests\CancelPaymentRequest;
 use Mollie\Api\Http\Requests\GetPaymentRequest;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 
 class StockTest extends TestCase
@@ -56,9 +58,10 @@ class StockTest extends TestCase
         $this->stock = new FakeStock;
     }
 
-    private function order(): Payment
+    /** @param  array<string, string>  $buyer */
+    private function order(array $buyer = []): Payment
     {
-        return $this->checkout->start('cd', shipping: $this->pickup)->payment;
+        return $this->checkout->start('cd', $buyer, shipping: $this->pickup)->payment;
     }
 
     private function pay(Payment $payment): void
@@ -392,7 +395,8 @@ class StockTest extends TestCase
 
     private bool $stripeDown = false;
 
-    private function stripeOrder(): Payment
+    /** @param  array<string, string>  $buyer */
+    private function stripeOrder(array $buyer = []): Payment
     {
         $this->app->instance(HoldsStock::class, $this->stock);
         Http::preventStrayRequests();
@@ -413,7 +417,41 @@ class StockTest extends TestCase
         $this->app->instance(PaymentGateway::class, $stripe);
         $this->checkout = new Checkout($stripe, app(Catalogue::class));
 
-        return $this->order();
+        return $this->order($buyer);
+    }
+
+    /** @return array<string, array{string, string}> */
+    public static function submittedAtStripe(): array
+    {
+        return [
+            'paid in the other tab, webhook late' => ['paid', 'already_paid'],
+            'a direct debit that is settling' => ['unpaid', 'still_open'],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('submittedAtStripe')]
+    public function a_repeated_order_starts_no_second_payment(string $paymentStatus, string $reason): void
+    {
+        $buyer = ['email' => 'buyer@example.org'];
+        $earlier = $this->stripeOrder($buyer);
+        $this->session = ['status' => 'complete', 'payment_status' => $paymentStatus];
+        $this->travel(Checkout::REUSE_MINUTES + 1)->minutes();
+
+        $this->assertNull($this->checkout->start('cd', $buyer, shipping: $this->pickup, replaces: [$earlier]));
+        $this->assertSame(CheckoutGuard::message($reason), $this->checkout->refusal());
+        $this->assertSame(1, Payment::count());
+    }
+
+    #[Test]
+    public function within_minutes_the_same_order_keeps_its_checkout(): void
+    {
+        $buyer = ['email' => 'buyer@example.org'];
+        $earlier = $this->stripeOrder($buyer);
+
+        $again = $this->checkout->start('cd', $buyer, shipping: $this->pickup, replaces: [$earlier]);
+        $this->assertSame($earlier->id, $again->payment->id);
+        $this->assertSame('open', $this->session['status']);
     }
 
     #[Test]

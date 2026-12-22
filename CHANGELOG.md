@@ -5,6 +5,7 @@
 ### Added
 
 - `Checkout::close($payment)` ends an open checkout its buyer came back from and frees the stock it reserved. The provider is asked first: a checkout that was paid meanwhile is fulfilled instead. Stripe closes any open checkout, Mollie only some payment methods. A gateway of your own can implement `ClosesCheckout`.
+- `Checkout::start(..., replaces: $payments)` takes what the same cart started earlier and has not paid. These checkouts are closed before a new payment starts. If one was paid meanwhile, the start is refused, so nobody pays twice. If the provider keeps one open, the same order leads back to it.
 
 ### Fixed
 

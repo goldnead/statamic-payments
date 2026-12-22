@@ -159,6 +159,8 @@ final class PaymentDetails
         'cycle_of',
         'resumed_from',
         'checkout_url',
+        // What Stripe was asked, sent again as it stands: amount included.
+        'provider_request',
         'resume_checkout_url',
         // Für wen gekauft wurde. Nur über `$details['for']`, geprüft; siehe
         // {@see PurchaseSubject}.

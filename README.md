@@ -91,21 +91,17 @@ command: delete rows older than a month on whatever schedule the site already ru
 DB::table('payment_webhook_events')->where('created_at', '<', now()->subMonth())->delete();
 ```
 
-To make Stripe the site's provider, bind it:
+To make Stripe the site's provider, switch it on:
 
-```php
-// A host service provider
-$this->app->bind(
-    \Goldnead\StatamicPayments\Contracts\PaymentGateway::class,
-    fn () => new \Goldnead\StatamicPayments\Gateways\StripeGateway(
-        // The cast matters: an unset `STRIPE_KEY` is null, and the constructor
-        // takes a string.
-        (string) config('statamic-payments.stripe.key'),
-    ),
-);
+```dotenv
+STATAMIC_PAYMENTS_PROVIDER=stripe
 ```
 
-Existing Mollie rows keep working: they say `mollie`, and that is what is asked about them.
+One provider takes new payments at a time. A site that binds `PaymentGateway` itself keeps its own
+binding, and this setting is then ignored.
+
+Existing Mollie rows keep working: they say `mollie`, and that is what is asked about them. Leave
+`MOLLIE_KEY` set, so refunds and running subscriptions on them still go through.
 
 ### A third provider
 
@@ -1355,6 +1351,7 @@ is paid. What was left of its period moves the new agreement's first charge back
 |---|---|---|
 | `products` | **none** | Nothing can be bought. An addon that shipped prices would be wrong about every site. |
 | `currency` | `EUR` | Must match what your provider account accepts. |
+| `provider` | `STATAMIC_PAYMENTS_PROVIDER`, `mollie` | Who takes new payments: `mollie` or `stripe`. |
 | `return_url` | `/danke` | Where the buyer lands after paying. **Not** where fulfilment happens. |
 | `rate_limit` | `60` | Per minute, per IP, on both webhook endpoints. |
 | `stripe.key` | `STRIPE_KEY` | Empty, and the Stripe adapter refuses to talk rather than half-working. Unused on a Mollie-only site. |

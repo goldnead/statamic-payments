@@ -4,6 +4,19 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Provider
+    |--------------------------------------------------------------------------
+    |
+    | Who takes new payments: `mollie` or `stripe`. Orders already placed stay
+    | with the provider written on them, so switching is safe at any time as
+    | long as the old provider's key stays in place for refunds and renewals.
+    |
+    */
+
+    'provider' => env('STATAMIC_PAYMENTS_PROVIDER', 'mollie'),
+
+    /*
+    |--------------------------------------------------------------------------
     | Mollie
     |--------------------------------------------------------------------------
     |

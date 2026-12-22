@@ -416,6 +416,10 @@ class Checkout
 
         if ($this->gateway->provider() === 'stripe') {
             $payload = $this->freeze($payment, $payload);
+
+            if ($payload === null) {
+                return new CheckoutResult($payment, (string) $this->checkoutUrlOf($payment));
+            }
         }
 
         if (isset($payload['customerId'])) {
@@ -463,15 +467,24 @@ class Checkout
      * key is made from the request as sent.
      *
      * @param  array<string, mixed>  $payload
-     * @return array<string, mixed>
+     * @return array<string, mixed>|null null when the checkout is open by now;
+     *                                   its URL is on `$payment` then
      */
-    private function freeze(Payment $payment, array $payload): array
+    private function freeze(Payment $payment, array $payload): ?array
     {
         // Two readers on SQLite, which has no row lock, cannot both write: one
         // fails as locked and runs again. Hence the attempts.
-        return DB::transaction(function () use ($payment, $payload): array {
+        return DB::transaction(function () use ($payment, $payload): ?array {
             $current = Payment::query()->lockForUpdate()->findOrFail($payment->getKey());
             $meta = (array) $current->meta;
+
+            // Answered since we last looked, and the frozen request is gone
+            // with the answer. Freezing ours now would open a second checkout.
+            if ($this->checkoutUrlOf($current) !== null) {
+                $payment->setRawAttributes($current->getAttributes(), true);
+
+                return null;
+            }
 
             if (! isset($meta['provider_request'])) {
                 $meta['provider_request'] = json_encode($payload, JSON_THROW_ON_ERROR);

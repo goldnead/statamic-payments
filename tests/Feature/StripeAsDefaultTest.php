@@ -148,6 +148,30 @@ class StripeAsDefaultTest extends TestCase
     }
 
     #[Test]
+    public function a_checkout_opened_meanwhile_is_not_opened_twice(): void
+    {
+        $payment = app(Checkout::class)->start('noten-paket', ['email' => 'k@example.com'])->payment;
+        $payment->forceFill(['meta' => [], 'customer_reference' => 'cus_first'])->save();
+        config(['statamic-payments.checkout.wait_ms' => 0, 'statamic-payments.follow_up.collect_mandate' => true]);
+
+        // The other request gets its answer while this one prepares its own.
+        Http::swap(new Factory);
+        Http::preventStrayRequests();
+        Http::fake(['*/v1/customers' => function () use ($payment) {
+            $payment->forceFill(['meta' => ['checkout_url' => 'https://checkout.stripe.com/cs_other']])->save();
+
+            return Http::response(['id' => 'cus_late']);
+        }]);
+
+        $second = app(Checkout::class)->start('noten-paket', ['email' => 'k@example.com']);
+
+        $this->assertSame($payment->id, $second->payment->id);
+        $this->assertSame('https://checkout.stripe.com/cs_other', $second->checkoutUrl);
+        $this->assertSame('cus_first', $second->payment->fresh()->customer_reference);
+        Http::assertSentCount(1);
+    }
+
+    #[Test]
     public function false_is_not_mollie(): void
     {
         config(['statamic-payments.provider' => false]);

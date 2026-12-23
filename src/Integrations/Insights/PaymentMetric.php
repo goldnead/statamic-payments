@@ -184,6 +184,8 @@ abstract class PaymentMetric implements HasFilterOptions, Metric
                 ->where('status', 'paid')
                 ->where('currency', $this->currencyOf($query))
                 ->whereNotNull('paid_at')
+                // Taken for somebody else, on an account of their own.
+                ->whereNull('meta->sold_by')
                 ->when($period->from, fn ($q) => $q->where('paid_at', '>=', $period->from))
                 // Half-open: `< midnight`, not `<= 23:59:59.999999`. A binding
                 // formats the upper bound as `Y-m-d H:i:s` and drops the
@@ -215,6 +217,7 @@ abstract class PaymentMetric implements HasFilterOptions, Metric
                 ->where('currency', $this->currencyOf($query))
                 ->where('refunded_cent', '>', 0)
                 ->whereNotNull('refunded_at')
+                ->whereNull('meta->sold_by')
                 ->when($period->from, fn ($q) => $q->where('refunded_at', '>=', $period->from))
                 ->when($period->toExclusive(), fn ($q) => $q->where('refunded_at', '<', $period->toExclusive()))
         );
@@ -438,6 +441,7 @@ abstract class PaymentMetric implements HasFilterOptions, Metric
                 ->where('payments.status', 'paid')
                 ->where('payments.currency', $this->currencyOf($query))
                 ->whereNotNull('payments.paid_at')
+                ->whereNull('payments.meta->sold_by')
                 ->when($period->from, fn ($q) => $q->where('payments.paid_at', '>=', $period->from))
                 ->when($period->toExclusive(), fn ($q) => $q->where('payments.paid_at', '<', $period->toExclusive()))
         )

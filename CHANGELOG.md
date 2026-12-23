@@ -5,6 +5,7 @@
 ### Added
 
 - A host's own Mollie adapter, registered under its own handle with `Gateways::register()` for accounts that are not this site's (Mollie Connect), can refund: `RefundRequests::enabled()` accepts its payments, and a failed refund on such an account is noticed. Before, both only worked for the handle `mollie`.
+- `meta.sold_by` on a payment names somebody else as the seller. Such a payment is left out of the revenue figures, and its buyer is not sent to LeadHub.
 
 ### Upgrading
 

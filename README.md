@@ -623,6 +623,9 @@ cancelled subscription keeps its paid period, because it *was* paid for; a refun
 fact. A **partial** refund leaves access alone: half the money back is not half a course, and there
 is no honest way to withdraw half an access.
 
+If a full refund **fails after the order was delivered**, the access stays withdrawn. Restoring it is
+a human decision, as after a won dispute. The log says so once, with the payment and the refund.
+
 ## Chargebacks
 
 A chargeback is not a refund, and it does not go in `refunded_cent`. A refund is a decision
@@ -986,9 +989,70 @@ Three rules, and each of them is deliberately *not* the obvious thing:
 - **Cancelling is not revoking.** Somebody who cancels has paid for the period they are in and keeps
   it to the end. Revoking would take away time they bought, and in the sibling a revocation carries a
   reason precisely because it means "taken away deliberately".
-- **A renewal without a date from the provider changes nothing**, and says so in the log. The
-  provider knows when it will charge again; a guess here is a grant that ends too early or too late,
-  and either way the customer finds out first.
+- **A renewal without a new date from the provider changes nothing**, says so in the log and stays
+  open on the payment (`meta.renewal_pending`). A date that is not after the day of the payment is
+  not a new one. The provider knows when it will charge again; a guess here is a grant that ends too
+  early or too late, and either way the customer finds out first.
+
+### Catching up what stayed open
+
+Two steps after a payment can fail while the payment itself stands: the subscription step (counting
+a cycle, starting or replacing an agreement) and the renewal of the access. Each leaves a note on
+the payment, `meta.agreement_pending` or `meta.renewal_pending`, and this command does the open step
+again:
+
+```bash
+php artisan payments:agreement-catch-up --dry-run   # lists, changes nothing
+php artisan payments:agreement-catch-up
+```
+
+**Nothing is scheduled for you.** Without the command an open renewal stays open: paid, and without
+the access. Schedule it:
+
+```php
+Schedule::command('payments:agreement-catch-up')->hourly()->withoutOverlapping();
+```
+
+It can be run again at any time. It delivers nothing a second time and counts a cycle at most once.
+It exits non-zero while a payment is still open and names the payment ids, so let the scheduler
+report failures.
+
+What it does with an open renewal:
+
+| Situation | Result |
+|---|---|
+| The end was noted when the cycle was paid | the access is renewed to that date |
+| No end was noted | the provider is asked again. Its date counts if it is after the payment and at most one interval later (plus three days for months of different length) |
+| No such date | nothing is renewed, the note stays, the command exits non-zero |
+| The access has no end, or already reaches further | left as it is, the note goes |
+| The cycle was refunded or charged back in full, or the access was withdrawn since | stays closed, the note goes |
+| Paused since, with `pause.access` = `immediate` | stays closed, the note goes; resuming renews it |
+| Switched to another product since | the product of the payment is renewed, not the new one |
+| Cancelled since | the paid period is renewed, with an end |
+
+Its limits:
+
+- **The last instalment may never get a date.** A provider that names no next charge after the last
+  one leaves the renewal open, and every run exits non-zero until a person decides. Set the end by
+  hand and run the command again:
+
+  ```php
+  $payment = \Goldnead\StatamicPayments\Models\Payment::findOrFail($id);
+  $meta = $payment->meta;
+  $meta['renewal_pending']['until'] = '2027-03-22'; // the end you decided on
+  $payment->forceFill(['meta' => $meta])->save();
+  ```
+
+- After a switch, or once the provider has charged again, its date belongs to something else and is
+  not used. A later paid cycle settles the older one when it carries the access far enough;
+  otherwise the end has to be set by hand as above.
+- A product that is no longer in the catalogue stays open: nobody can say what it grants.
+- `pause.access` is read when the command runs, not as it was on the day of the pause.
+- Cycles lost before the note existed carry none and are not found.
+- A cycle that could not be counted before its agreement ended is treated as a straggler: not
+  counted, not renewed, and the command reports success for it.
+- `EntitlementRenewed` can fire more than once for one cycle, also when two runs work at the same
+  time. Listeners that send mail should check. Keep `withoutOverlapping()`.
 
 ## Abandoned checkouts
 

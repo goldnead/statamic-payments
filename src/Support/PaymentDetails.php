@@ -149,6 +149,8 @@ final class PaymentDetails
      * einem Listener, zu welchem Abo eine Zyklus-Zahlung gehört.
      */
     public const RESERVED_META = [
+        'agreement_pending',
+        'renewal_pending',
         'stock_unavailable',
         'stock_event_pending',
         'shipping_address',
@@ -162,6 +164,8 @@ final class PaymentDetails
         // What Stripe was asked, sent again as it stands: amount included.
         'provider_request',
         'resume_checkout_url',
+        // What was ordered, so a repeated order finds this payment again.
+        'order_fingerprint',
         // Für wen gekauft wurde. Nur über `$details['for']`, geprüft; siehe
         // {@see PurchaseSubject}.
         'entitlement_subject',

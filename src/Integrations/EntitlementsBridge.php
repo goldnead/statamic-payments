@@ -7,8 +7,12 @@ use Goldnead\StatamicPayments\Models\Payment;
 use Goldnead\StatamicPayments\Models\PaymentItem;
 use Goldnead\StatamicPayments\Models\Subscription;
 use Goldnead\StatamicPayments\Support\Catalogue;
+use Goldnead\StatamicPayments\Support\ProviderUnavailable;
 use Goldnead\StatamicPayments\Support\PurchaseSubject;
+use Goldnead\StatamicPayments\Support\Subscriptions;
+use Illuminate\Database\DetectsConcurrencyErrors;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Throwable;
 
@@ -30,6 +34,8 @@ use Throwable;
  */
 class EntitlementsBridge
 {
+    use DetectsConcurrencyErrors;
+
     protected const FACADE = '\Goldnead\Entitlements\Facades\Entitlements';
 
     /** Die `source` jedes Zugangs, den diese Brücke schreibt. */
@@ -62,6 +68,11 @@ class EntitlementsBridge
      * A failure here is logged, not thrown. The money is taken and the row says
      * so; an entitlements outage must not release the fulfilment claim and send
      * the whole webhook round again.
+     *
+     * One exception: the money went back in the meantime. See
+     * {@see whileMoneyIsHere()}.
+     *
+     * @throws ProviderUnavailable
      */
     public function grantFor(Payment $payment): void
     {
@@ -95,6 +106,16 @@ class EntitlementsBridge
             return;
         }
 
+        if (! $this->whileMoneyIsHere($payment, fn () => $this->grantLines($payment, $subject))) {
+            // Thrown, so the fulfilment claim goes back and the provider calls
+            // again. That delivery finds the payment closed and ends quietly,
+            // and if this refund fails later, the order can still be fulfilled.
+            throw new ProviderUnavailable('statamic-payments: the payment was refunded or charged back while it was being fulfilled; no access was granted.');
+        }
+    }
+
+    private function grantLines(Payment $payment, mixed $subject): void
+    {
         // Every line, not just the primary one. An order bump the buyer ticked
         // and paid for is as bought as the thing they came for; granting only
         // the first would take money for the second and hand over nothing.
@@ -129,29 +150,327 @@ class EntitlementsBridge
      *
      * The new end comes from the provider's own `next_payment_at` wherever it
      * has one. It knows when it will charge again; computing it here would mean
-     * two clocks that drift.
+     * two clocks that drift. If it names no new one, nothing is renewed and the
+     * payment keeps its note: the date still on the row is the day of this very
+     * cycle, not the end of what it paid for.
+     *
+     * Never throws: the cycle is counted, and what follows (the coupon, the end
+     * of a plan) must not wait for the access. What fails stays on the payment
+     * as `meta.renewal_pending`, and `payments:agreement-catch-up` does it again.
      */
     public function renewFor(Subscription $subscription, Payment $payment): void
     {
-        if (! $this->available() || ! $this->canRenew()) {
+        if ($this->tracksRenewals()) {
+            $this->renewUntil($subscription, $payment, $subscription->next_payment_at ?? $this->endOfPause($subscription));
+        }
+    }
+
+    /** Whether a paid cycle has an access to renew at all. */
+    public function tracksRenewals(): bool
+    {
+        return $this->available() && $this->canRenew();
+    }
+
+    /**
+     * Note that this payment still has an access to renew.
+     *
+     * Called in the transaction that counts the cycle, so a counted cycle
+     * without its renewal cannot exist unnoticed, not even after a crash or a
+     * lock that also stops the failure from being written down.
+     *
+     * @param  Carbon|null  $due  the next charge the row named before this cycle
+     */
+    public function expectRenewal(Payment $payment, ?Carbon $due = null): void
+    {
+        if ($this->tracksRenewals()) {
+            $this->noteRenewal($payment, array_filter([
+                'since' => Carbon::now()->toIso8601String(),
+                'due' => $due?->toIso8601String(),
+            ]));
+        }
+    }
+
+    /**
+     * Renew what `meta.renewal_pending` says is still open. Nothing else: no
+     * count, no event of this package.
+     *
+     * @return bool false if it is still open
+     */
+    public function catchUpRenewal(Payment $payment): bool
+    {
+        $payment = $payment->fresh() ?? $payment;
+        $marker = data_get($payment->meta, 'renewal_pending');
+
+        if (! is_array($marker)) {
+            return true;
+        }
+
+        $subscription = Subscription::query()->find($payment->subscription_id);
+
+        if (! $subscription instanceof Subscription || ! $this->tracksRenewals()) {
+            Log::error('statamic-payments: a renewal is open and cannot be caught up; the agreement is gone or entitlements is switched off.', [
+                'payment_id' => $payment->getKey(),
+            ]);
+
+            return false;
+        }
+
+        $since = Carbon::parse($marker['since'] ?? $payment->paid_at ?? $payment->created_at);
+
+        // The end as it was when the cycle was paid; the agreement has moved on
+        // since. Without one the provider is asked again, and never a guess.
+        $bis = $this->newEnd($payment, is_string($marker['until'] ?? null) ? Carbon::parse($marker['until']) : null)
+            ?? $this->newEnd($payment, $this->endOfPause($subscription))
+            ?? $this->endFromProvider($subscription, $payment);
+
+        // Asking takes time. What happened to the agreement meanwhile counts.
+        $subscription = $subscription->fresh() ?? $subscription;
+
+        // Paused after this cycle, and the pause ended the access at once. On
+        // time the renewal came first and the pause then closed it. `paused_at`
+        // stands until it resumes, a cancellation in between included.
+        if ($subscription->paused_at?->greaterThanOrEqualTo($since)
+            && config('statamic-payments.pause.access', 'period_end') === 'immediate') {
+            Log::info('statamic-payments: an open renewal is settled without renewing; the agreement was paused since and its access ended with the pause.', [
+                'subscription_id' => $subscription->getKey(),
+                'payment_id' => $payment->getKey(),
+            ]);
+            $this->noteRenewal($payment, null);
+
+            return true;
+        }
+
+        return $this->renewUntil($subscription, $payment, $bis, $since);
+    }
+
+    /** `$bis` if it can be the end of what this payment paid for: after the day it was paid. */
+    private function newEnd(Payment $payment, ?Carbon $bis): ?Carbon
+    {
+        return $payment->paid_at !== null && $bis?->lessThanOrEqualTo($payment->paid_at) ? null : $bis;
+    }
+
+    /**
+     * The end the provider names today, if it can still be the one of this cycle.
+     *
+     * Not after a switch, the date is the other product's then. And not once it
+     * has charged again: that date lies more than an interval after this payment.
+     */
+    private function endFromProvider(Subscription $subscription, Payment $payment): ?Carbon
+    {
+        if ($payment->product !== $subscription->product) {
+            return null;
+        }
+
+        $bis = $this->newEnd($payment, app(Subscriptions::class)->nextDateFromProvider($subscription));
+
+        return $bis?->lessThanOrEqualTo($this->latestEnd($subscription, $payment)) ? $bis : null;
+    }
+
+    /**
+     * The latest day one cycle can have paid for. A limit to check dates
+     * against, never a date to write down.
+     */
+    private function latestEnd(Subscription $subscription, Payment $payment): Carbon
+    {
+        $interval = (string) $subscription->interval;
+        $latest = Subscription::addInterval(Carbon::parse($payment->paid_at ?? $payment->created_at), $interval);
+
+        // From the 28th of February a month runs to the 31st of March.
+        return preg_match('/month|year/i', $interval) ? $latest->addDays(3) : $latest;
+    }
+
+    /**
+     * During a pause there is no next charge; a debit that settled then paid up
+     * to the day the pause will resume on.
+     */
+    private function endOfPause(Subscription $subscription): ?Carbon
+    {
+        $bis = data_get($subscription->meta, 'pause.next_payment_at');
+
+        return $subscription->isPaused() && is_string($bis) ? Carbon::parse($bis) : null;
+    }
+
+    /** @return bool false if it failed and is noted as open */
+    private function renewUntil(Subscription $subscription, Payment $payment, ?Carbon $bis, ?Carbon $since = null): bool
+    {
+        $error = 'the entitlement could not be renewed, see the log';
+
+        try {
+            $subject = $this->subjectOfSubscription($subscription, $payment);
+            $renewed = true;
+
+            if ($since === null && $subject !== null) {
+                $bis = $this->newEnd($payment, $bis);
+                $bis = $this->isStillTheOldDate($subscription, $payment, $subject, $bis) ? null : $bis;
+            }
+
+            if ($bis === null) {
+                $error = 'the provider names no new date for this cycle';
+            }
+
+            // The note goes in the same transaction as the renewal: both or neither.
+            $here = $subject === null || $this->whileMoneyIsHere($payment, function () use ($subscription, $payment, $subject, $bis, $since, &$renewed): void {
+                $renewed = $since === null
+                    ? $this->extendFor($subscription, $subject, $bis)
+                    : $this->extendFor($subscription, $subject, $bis, $since, $payment);
+
+                if ($renewed) {
+                    $this->noteRenewal($payment, null);
+                }
+            }, 3);
+
+            if (! $here) {
+                Log::warning('statamic-payments: a cycle was refunded or charged back before its access was renewed; nothing was renewed.', [
+                    'subscription_id' => $subscription->getKey(),
+                    'payment_id' => $payment->getKey(),
+                ]);
+            }
+
+            if (! $here || $subject === null) {
+                $this->noteRenewal($payment, null);
+            }
+
+            if ($renewed) {
+                return true;
+            }
+        } catch (Throwable $e) {
+            $error = $e->getMessage();
+
+            Log::error('statamic-payments: a paid cycle did not renew its access; it is marked renewal_pending.', [
+                'subscription_id' => $subscription->getKey(),
+                'payment_id' => $payment->getKey(),
+                'exception' => $e,
+            ]);
+        }
+
+        try {
+            $before = data_get($payment->fresh()?->meta, 'renewal_pending');
+
+            $this->noteRenewal($payment, [
+                'since' => $before['since'] ?? Carbon::now()->toIso8601String(),
+                'last_attempt_at' => Carbon::now()->toIso8601String(),
+                'attempts' => (int) ($before['attempts'] ?? 0) + 1,
+                'until' => $before['until'] ?? $bis?->toIso8601String(),
+                'error' => mb_substr($error, 0, 500),
+            ]);
+        } catch (Throwable $e) {
+            // The note from `expectRenewal()` still stands, only less detailed.
+            Log::critical('statamic-payments: a failed renewal could not be written down.', [
+                'payment_id' => $payment->getKey(),
+                'exception' => $e,
+            ]);
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether `$bis` is still the day of this cycle itself.
+     *
+     * {@see newEnd()} catches most of that by the payment. Here the row's date
+     * did not move with the cycle, and either lies within a day of the payment
+     * (a date without a time, read in another zone, can be a few hours later),
+     * or the access reaches it already and nothing would be renewed. The same
+     * date alone proves nothing: a sweep may have fetched the new one before
+     * the webhook came.
+     */
+    private function isStillTheOldDate(Subscription $subscription, Payment $payment, mixed $subject, ?Carbon $bis): bool
+    {
+        $due = data_get($payment->fresh()?->meta, 'renewal_pending.due');
+
+        if ($bis === null || ! is_string($due) || $bis->greaterThan(Carbon::parse($due))) {
+            return false;
+        }
+
+        if ($payment->paid_at !== null && $bis->lessThanOrEqualTo($payment->paid_at->copy()->addDay())) {
+            return true;
+        }
+
+        $refs = $this->refsForSubscription($subscription);
+
+        foreach ($this->slugsFor($subscription->product) as $slug) {
+            $grant = $this->ownGrant($subject, $slug, $refs);
+
+            if ($grant?->expires_at !== null && $bis->lessThanOrEqualTo($grant->expires_at)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Write `meta.renewal_pending`, or take it away with null.
+     *
+     * @param  array<string, mixed>|null  $note
+     */
+    private function noteRenewal(Payment $payment, ?array $note): void
+    {
+        $row = Payment::query()->whereKey($payment->getKey())->first();
+        $meta = $row->meta ?? [];
+
+        if ($row === null || ($note === null && ! array_key_exists('renewal_pending', $meta))) {
             return;
         }
 
-        $subject = $this->subjectOfSubscription($subscription, $payment);
+        unset($meta['renewal_pending']);
+        $row->forceFill(['meta' => $note === null ? $meta : $meta + ['renewal_pending' => $note]])->saveQuietly();
+    }
 
-        if ($subject === null) {
-            return;
+    /**
+     * Run `$write` only if the money is still here, and keep it so until it is done.
+     *
+     * A refund or a chargeback can be booked after the fulfilment claim. Its
+     * withdrawal then finds no access yet, and an access written afterwards
+     * would stay open for good. So the check and the write share one
+     * transaction that holds the payment row: money booked before it is seen
+     * here, money booked after it waits and finds the access to withdraw.
+     *
+     * The write to the row comes first because it locks on every engine.
+     * `lockForUpdate()` compiles to nothing on SQLite.
+     *
+     * @param  int  $attempts  how often to try when the database reports a lock.
+     *                         Each try fires the events inside `$write` again.
+     * @return bool false if the money is gone and nothing was written
+     */
+    private function whileMoneyIsHere(Payment $payment, callable $write, int $attempts = 1): bool
+    {
+        // Nothing was paid, so nothing can go back.
+        if ($payment->amount_cent <= 0) {
+            $write();
+
+            return true;
         }
 
-        // During a pause there is no next charge; a debit that settled then
-        // paid up to the day the pause will resume on.
-        $bis = $subscription->next_payment_at;
+        return DB::transaction(function () use ($payment, $write): bool {
+            $row = Payment::query()->whereKey($payment->getKey());
+            (clone $row)->update(['updated_at' => Carbon::now()]);
+            $fresh = (clone $row)->lockForUpdate()->first();
 
-        if ($bis === null && $subscription->isPaused() && is_string(data_get($subscription->meta, 'pause.next_payment_at'))) {
-            $bis = Carbon::parse((string) data_get($subscription->meta, 'pause.next_payment_at'));
+            if ($fresh === null || $fresh->charged_back_at !== null || $fresh->refunded_cent >= $fresh->amount_cent) {
+                return false;
+            }
+
+            $write();
+
+            // Failures inside `$write` are logged, not thrown. On Postgres a
+            // failed statement has already undone the whole transaction and the
+            // commit would say nothing. Any query says it.
+            (clone $row)->exists();
+
+            return true;
+        }, $attempts);
+    }
+
+    /**
+     * After a deadlock MySQL has undone the whole transaction, accesses already
+     * written included. Logging and carrying on would lose them silently.
+     */
+    private function throwIfTransactionIsLost(Throwable $e): void
+    {
+        if (DB::transactionLevel() > 0 && $this->causedByConcurrencyError($e)) {
+            throw $e;
         }
-
-        $this->extendFor($subscription, $subject, $bis);
     }
 
     /**
@@ -254,9 +573,30 @@ class EntitlementsBridge
 
     /**
      * Push every grant of this agreement's product to `$bis`, or grant it.
+     *
+     * @param  Carbon|null  $since  when a renewal that is being caught up was due.
+     *                              An access withdrawn after that stays withdrawn:
+     *                              on time it would have been renewed first and
+     *                              withdrawn then.
+     * @param  Payment|null  $paid  the cycle being caught up. Its product is the
+     *                              one that was paid for; the agreement may have
+     *                              switched since.
+     * @return bool false if one of them was not renewed; the others are done
      */
-    protected function extendFor(Subscription $subscription, mixed $subject, ?Carbon $bis): void
+    protected function extendFor(Subscription $subscription, mixed $subject, ?Carbon $bis, ?Carbon $since = null, ?Payment $paid = null): bool
     {
+        $product = $paid->product ?? $subscription->product;
+
+        if ($paid !== null && app(Catalogue::class)->find($product) === null) {
+            Log::error('statamic-payments: a renewal is open for a product the catalogue does not know; nobody can say what it grants.', [
+                'subscription_id' => $subscription->getKey(),
+                'payment_id' => $paid->getKey(),
+                'product' => $product,
+            ]);
+
+            return false;
+        }
+
         if ($bis === null) {
             // Kein Datum vom Anbieter: lieber nichts verlaengern als raten. Ein
             // geratenes Ende ist ein Zugang, der zu frueh oder zu spaet endet,
@@ -264,18 +604,43 @@ class EntitlementsBridge
             Log::warning('statamic-payments: a renewal without a next date; the entitlement was left as it was.', [
                 'subscription_id' => $subscription->getKey(),
             ]);
-
-            return;
         }
 
         // Je Slug einzeln, und der Fehlschlag des einen haelt den naechsten
         // nicht auf: ein Abo auf ein Buendel verlaengert drei Zugaenge, und
         // zwei verlaengerte sind besser als keiner.
         $refs = $this->refsForSubscription($subscription);
+        $alle = true;
 
-        foreach ($this->slugsFor($subscription->product) as $slug) {
+        foreach ($this->slugsFor($product) as $slug) {
             try {
                 $facade = self::FACADE;
+
+                if ($paid !== null) {
+                    $grant = $this->ownGrant($subject, $slug, $refs);
+
+                    // Ohne Ende: jemand hat ihn inzwischen auf Dauer gestellt,
+                    // oder er war es immer. Nachholen gibt, es nimmt nichts.
+                    // Oder er reicht, ohne dass ein Datum zu haben waere, laengst
+                    // so weit, wie diese Rate reichen kann.
+                    if ($grant !== null && ($grant->expires_at === null
+                        || ($bis === null && $grant->expires_at->greaterThanOrEqualTo($this->latestEnd($subscription, $paid))))) {
+                        continue;
+                    }
+
+                    if ($grant === null && $since !== null && $this->ownedBy($facade::forSubject($subject), $refs)
+                        ->where('product_slug', $slug)->whereNotNull('revoked_at')->get()
+                        ->contains(fn ($grant) => $grant->revoked_at->greaterThanOrEqualTo($since))) {
+                        continue;
+                    }
+                }
+
+                if ($bis === null) {
+                    $alle = false;
+
+                    continue;
+                }
+
                 $verlaengert = $this->renewOwn($subject, $slug, $refs, $bis);
 
                 // Nichts zu verlaengern heisst: es gab noch keinen Zugang. Das ist
@@ -292,14 +657,20 @@ class EntitlementsBridge
                     );
                 }
             } catch (Throwable $e) {
+                $this->throwIfTransactionIsLost($e);
+
                 Log::error('statamic-payments: the entitlements bridge could not renew; the charge stands, the access does not follow.', [
                     'subscription_id' => $subscription->getKey(),
-                    'product' => $subscription->product,
+                    'product' => $product,
                     'grants' => $slug,
                     'exception' => $e->getMessage(),
                 ]);
+
+                $alle = false;
             }
         }
+
+        return $alle;
     }
 
     /**
@@ -772,6 +1143,20 @@ class EntitlementsBridge
     }
 
     /**
+     * Der eigene, nicht entzogene Zugang eines Abos auf ein Produkt.
+     *
+     * @param  list<string>  $refs
+     */
+    private function ownGrant(mixed $subject, string $slug, array $refs): ?object
+    {
+        return $this->ownedBy((self::FACADE)::forSubject($subject), $refs)
+            ->where('product_slug', $slug)
+            ->whereNull('revoked_at')
+            ->orderByDesc('id')
+            ->first();
+    }
+
+    /**
      * Den eigenen Zugang dieses Abos bis `$bis` verlängern. Null, wenn es
      * keinen gibt; dann vergibt der Aufrufer.
      *
@@ -788,13 +1173,7 @@ class EntitlementsBridge
      */
     protected function renewOwn(mixed $subject, string $slug, array $refs, Carbon $bis): ?object
     {
-        $facade = self::FACADE;
-
-        $grant = $this->ownedBy($facade::forSubject($subject), $refs)
-            ->where('product_slug', $slug)
-            ->whereNull('revoked_at')
-            ->orderByDesc('id')
-            ->first();
+        $grant = $this->ownGrant($subject, $slug, $refs);
 
         if ($grant === null) {
             return null;
@@ -907,6 +1286,8 @@ class EntitlementsBridge
             try {
                 $this->grantSlug($payment, $slug, $subject, $startsAt, $expiresAt);
             } catch (Throwable $e) {
+                $this->throwIfTransactionIsLost($e);
+
                 Log::error('statamic-payments: the entitlements bridge failed; the payment stands, the grant does not.', [
                     'payment_id' => $payment->getKey(),
                     'product' => $handle,

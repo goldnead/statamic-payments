@@ -11,6 +11,7 @@ use Goldnead\StatamicPayments\Events\SubscriptionPlanCompleted;
 use Goldnead\StatamicPayments\Events\SubscriptionRenewed;
 use Goldnead\StatamicPayments\Events\SubscriptionStarted;
 use Goldnead\StatamicPayments\Events\SubscriptionStartFailed;
+use Goldnead\StatamicPayments\Integrations\EntitlementsBridge;
 use Goldnead\StatamicPayments\Models\Cancellation;
 use Goldnead\StatamicPayments\Models\Payment;
 use Goldnead\StatamicPayments\Models\PaymentItem;
@@ -848,10 +849,13 @@ class Subscriptions
 
     /**
      * A paid cycle on a paused row: counted, the paid period carried into the
-     * resume date, the access renewed to it.
+     * resume date.
      */
-    protected function countDuringPause(Subscription $subscription, Payment $payment): Subscription
+    protected function countDuringPause(Subscription $subscription): void
     {
+        // Read again: a second attempt after a lock must not count on top of
+        // what the first one left on the object.
+        $subscription = $subscription->fresh() ?? $subscription;
         $meta = $subscription->meta ?? [];
         $pause = is_array($meta['pause'] ?? null) ? $meta['pause'] : [];
         $anchor = $pause['anchor'] ?? $pause['next_payment_at'] ?? null;
@@ -868,17 +872,70 @@ class Subscriptions
             'times_charged' => ((int) $subscription->times_charged) + 1,
             'meta' => $meta,
         ])->save();
+    }
 
-        $subscription = $subscription->fresh() ?? $subscription;
+    /**
+     * Take this cycle and count it, together or not at all.
+     *
+     * The conditional update is the claim: a redelivered webhook must not count
+     * the same cycle twice, and the count is what decides when a payment plan
+     * is finished. Claimed but not counted would be lost for good, because
+     * every later attempt stops at the claim.
+     *
+     * @return bool false if it was counted before
+     */
+    private function countCycle(Payment $payment, Subscription $subscription, callable $count): bool
+    {
+        // The date before the provider is asked for the next one: this cycle's own.
+        $due = $subscription->next_payment_at;
 
-        Log::info('statamic-payments: a charge settled during a pause and was counted.', [
-            'subscription_id' => $subscription->getKey(),
-            'payment_id' => $payment->getKey(),
-        ]);
+        return DB::transaction(function () use ($payment, $subscription, $count, $due): bool {
+            $claimed = Payment::query()
+                ->whereKey($payment->getKey())
+                ->whereNull('subscription_id')
+                ->update(['subscription_id' => $subscription->getKey(), 'updated_at' => now()]);
 
-        SubscriptionRenewed::dispatch($subscription, $payment);
+            if ($claimed === 0) {
+                return false;
+            }
 
-        return $subscription;
+            $count();
+            app(EntitlementsBridge::class)->expectRenewal($payment, $due);
+
+            return true;
+        }, 3);
+    }
+
+    /**
+     * A plan that has paid its last instalment is over. The provider stops by
+     * itself; this is about the row saying so, so a report does not show a
+     * finished plan as still running.
+     */
+    private function completeIfPaidOff(Subscription $subscription, Payment $payment): void
+    {
+        if ($subscription->times === null || $subscription->times_charged < $subscription->times) {
+            return;
+        }
+
+        // A second catch-up can read the same live plan. Only the writer
+        // that actually completes it owns the two notifications.
+        $completed = Subscription::query()
+            ->whereKey($subscription->getKey())
+            ->whereIn('status', [Subscription::STATUS_ACTIVE, Subscription::STATUS_PENDING])
+            ->whereColumn('times_charged', '>=', 'times')
+            ->update([
+                'status' => Subscription::STATUS_COMPLETED,
+                'ended_at' => now(),
+                'next_payment_at' => null,
+            ]);
+
+        $subscription->refresh();
+        if ($completed === 0) {
+            return;
+        }
+
+        SubscriptionEnded::dispatch($subscription->fresh() ?? $subscription);
+        SubscriptionPlanCompleted::dispatch($subscription->fresh() ?? $subscription, $payment);
     }
 
     /**
@@ -940,15 +997,16 @@ class Subscriptions
             return null;
         }
 
-        // Claimed with a conditional update rather than read-then-write: a
-        // redelivered webhook must not count the same cycle twice, and the
-        // count is what decides when a payment plan is finished.
-        $counted = Payment::query()
-            ->whereKey($payment->getKey())
-            ->whereNull('subscription_id')
-            ->update(['subscription_id' => $subscription->getKey(), 'updated_at' => now()]);
+        // Counted before. Only a catch-up comes back here, and the one step it
+        // may still find open on the agreement is the end of a plan. An open
+        // renewal is on the payment, see EntitlementsBridge::catchUpRenewal().
+        $counted = Payment::query()->whereKey($payment->getKey())->value('subscription_id');
 
-        if ($counted === 0) {
+        if ($counted !== null) {
+            if ((int) $counted === (int) $subscription->getKey() && $subscription->isLive()) {
+                $this->completeIfPaidOff($subscription, $payment);
+            }
+
             return $subscription;
         }
 
@@ -963,7 +1021,18 @@ class Subscriptions
                 // A direct debit on the agreement the pause ended (Mollie)
                 // settled late. It pays one more period: counted, and the
                 // day the pause will resume on moves one period on.
-                return $this->countDuringPause($subscription, $payment);
+                if ($this->countCycle($payment, $subscription, fn () => $this->countDuringPause($subscription))) {
+                    $subscription = $subscription->fresh() ?? $subscription;
+
+                    Log::info('statamic-payments: a charge settled during a pause and was counted.', [
+                        'subscription_id' => $subscription->getKey(),
+                        'payment_id' => $payment->getKey(),
+                    ]);
+
+                    SubscriptionRenewed::dispatch($subscription, $payment);
+                }
+
+                return $subscription;
             }
         }
 
@@ -971,6 +1040,9 @@ class Subscriptions
         // Without this a late cycle on a finished plan fires `SubscriptionEnded`
         // a second time and overwrites the date it ended.
         if (! $subscription->isLive() && ! $subscription->isClaimed()) {
+            Payment::query()->whereKey($payment->getKey())->whereNull('subscription_id')
+                ->update(['subscription_id' => $subscription->getKey(), 'updated_at' => now()]);
+
             Log::warning('statamic-payments: a cycle arrived for an agreement that is already over.', [
                 'subscription_id' => $subscription->getKey(),
                 'status' => $subscription->status,
@@ -992,48 +1064,55 @@ class Subscriptions
             // not the claim making progress.
             $next = $this->nextDateFromProvider($subscription);
 
-            Subscription::query()->toBase()->where('id', $subscription->getKey())->update(array_filter([
+            $counted = $this->countCycle($payment, $subscription, fn () => Subscription::query()->toBase()->where('id', $subscription->getKey())->update(array_filter([
                 'times_charged' => DB::raw('times_charged + 1'),
                 'next_payment_at' => $next?->copy()->setTimezone((string) config('app.timezone', 'UTC'))->format('Y-m-d H:i:s'),
-            ], fn ($v) => $v !== null));
+            ], fn ($v) => $v !== null)));
 
             $subscription = $subscription->fresh() ?? $subscription;
 
-            SubscriptionRenewed::dispatch($subscription, $payment);
+            if ($counted) {
+                SubscriptionRenewed::dispatch($subscription, $payment);
+            }
 
             return $subscription;
         }
 
-        $subscription->increment('times_charged');
+        if (! $this->countCycle($payment, $subscription, fn () => $subscription->increment('times_charged'))) {
+            return $subscription;
+        }
+
         $subscription = $subscription->fresh() ?? $subscription;
 
         // What the provider says about the agreement itself, taken while we are
         // already talking to it. Without this a suspension after failed charges
         // never reaches the row, and the screen keeps saying "active" for
         // somebody whose card stopped working.
-        $this->refresh($subscription);
+        if ($subscription->remaining() === 0) {
+            // The provider may already say "completed". Keep the date for
+            // renewal, but let completeIfPaidOff own the status transition.
+            $next = $this->nextDateFromProvider($subscription);
+            if ($next !== null) {
+                Subscription::query()
+                    ->whereKey($subscription->getKey())
+                    ->whereIn('status', [Subscription::STATUS_ACTIVE, Subscription::STATUS_PENDING])
+                    ->update(['next_payment_at' => $next->copy()->setTimezone((string) config('app.timezone', 'UTC'))]);
+            }
+        } else {
+            $this->refresh($subscription);
+        }
         $subscription = $subscription->fresh() ?? $subscription;
 
         SubscriptionRenewed::dispatch($subscription, $payment);
 
         // The next charge may cost something else: a coupon that covered this
         // one may not cover the next (statamic-offers O6).
-        $this->followCoupon($subscription);
-        $subscription = $subscription->fresh() ?? $subscription;
-
-        // A plan that has paid its last instalment is over. The provider stops
-        // by itself; this is about the row saying so, so a report does not show
-        // a finished plan as still running.
-        if ($subscription->times !== null && $subscription->times_charged >= $subscription->times) {
-            $subscription->forceFill([
-                'status' => Subscription::STATUS_COMPLETED,
-                'ended_at' => now(),
-                'next_payment_at' => null,
-            ])->save();
-
-            SubscriptionEnded::dispatch($subscription->fresh() ?? $subscription);
-            SubscriptionPlanCompleted::dispatch($subscription->fresh() ?? $subscription, $payment);
+        if ($subscription->remaining() !== 0) {
+            $this->followCoupon($subscription);
+            $subscription = $subscription->fresh() ?? $subscription;
         }
+
+        $this->completeIfPaidOff($subscription, $payment);
 
         return $subscription;
     }
@@ -1272,7 +1351,7 @@ class Subscriptions
     }
 
     /** The next charge date the provider reports for this row's agreement, or null. */
-    protected function nextDateFromProvider(Subscription $subscription): ?Carbon
+    public function nextDateFromProvider(Subscription $subscription): ?Carbon
     {
         $gateway = $this->agreementGateway($subscription);
 

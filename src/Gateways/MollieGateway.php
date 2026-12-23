@@ -2,6 +2,7 @@
 
 namespace Goldnead\StatamicPayments\Gateways;
 
+use Goldnead\StatamicPayments\Contracts\ClosesCheckout;
 use Goldnead\StatamicPayments\Contracts\ListsSubscriptions;
 use Goldnead\StatamicPayments\Contracts\MandateGateway;
 use Goldnead\StatamicPayments\Contracts\ReadsCardExpiry;
@@ -42,7 +43,7 @@ use Throwable;
  * uninstallable on half the versions its own composer.json promises. Found by
  * installing it, not by reading it.
  */
-class MollieGateway implements ListsSubscriptions, MandateGateway, ReadsCardExpiry, RefundGateway, RefundHistory, SubscriptionGateway, UpdatesSubscriptions
+class MollieGateway implements ClosesCheckout, ListsSubscriptions, MandateGateway, ReadsCardExpiry, RefundGateway, RefundHistory, SubscriptionGateway, UpdatesSubscriptions
 {
     public function supportsFollowUp(): bool
     {
@@ -381,6 +382,25 @@ class MollieGateway implements ListsSubscriptions, MandateGateway, ReadsCardExpi
         }
 
         return false;
+    }
+
+    /**
+     * Only some methods can be cancelled while open. The others end by themselves.
+     *
+     * @see https://docs.mollie.com/reference/cancel-payment
+     */
+    public function closeCheckout(string $providerId): void
+    {
+        try {
+            $this->client->payments->cancel($providerId);
+        } catch (Throwable $e) {
+            if (self::couldNotBeAsked($e)) {
+                throw new ProviderUnavailable("statamic-payments: Mollie could not be asked to cancel [{$providerId}]: {$e->getMessage()}", 0, $e);
+            }
+
+            // Refused: paid, over, or not cancelable. `fetch()` says which, and
+            // reports a rejected key.
+        }
     }
 
     public function fetch(string $providerId): RemotePayment

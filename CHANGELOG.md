@@ -10,6 +10,31 @@
 
 - No migration, no new config key.
 
+## 1.36.0 — 2026-12-23
+
+### Added
+
+- `Checkout::close($payment)` ends an open checkout its buyer came back from and frees the stock it reserved. The provider is asked first: a checkout that was paid meanwhile is fulfilled instead. Stripe closes any open checkout, Mollie only some payment methods. A gateway of your own can implement `ClosesCheckout`.
+- `Checkout::start(..., replaces: $payments)` takes what the same cart started earlier and has not paid. These checkouts are closed before a new payment starts. If one was paid meanwhile, the start is refused, so nobody pays twice. If the provider keeps one open, the same order leads back to it, however often it is sent. While a direct debit is still settling at Stripe, the same goods cannot be ordered again; the buyer is told that the first payment is still open. A checkout closed this way fires `PaymentFailed`, like one that expires. So does one the provider never answered: after a few minutes it ends, and the provider is asked anew.
+
+### Fixed
+
+- Stripe: a full refund that reached the site before the order was fulfilled and then failed at Stripe left the buyer without the order. The money stayed with the shop, but nothing was delivered. The event about the failed refund now fulfils the payment. If Stripe cannot confirm it, the event is left for redelivery.
+- Stripe: a refund event that could not be handled gives its claim back, so the redelivery and the Resend button work. A refund that cannot be read, or that has an unknown status, is left for redelivery. Before, it was dropped.
+- A full refund that fails after delivery leaves the access withdrawn, as before, but now says so in the log. Restoring it is a human decision.
+- A second refund announced while a failed one still filled the payment was booked with too little, down to zero. The missing part is booked as soon as the first one is reversed.
+- A refund or chargeback booked while an order was being fulfilled could leave the access open for good. The check and the grant now share one transaction that holds the payment row.
+- A paid cycle whose access could not be renewed was only logged. It now stays on the payment as `meta.renewal_pending`, and `payments:agreement-catch-up` renews it. A cycle is claimed, counted and noted in one transaction.
+- A renewal no longer uses the date of the cycle just paid as its end. If the provider names no new date, nothing is renewed and the note stays.
+- The end of a payment plan (`SubscriptionEnded`, `SubscriptionPlanCompleted`) is announced once, also when two runs finish the same plan. A plan the provider already reports as completed still announces it.
+- A failed follow-up charge no longer inherits `agreement_pending` and `renewal_pending` from the first payment.
+
+### Upgrading
+
+- No migration, no new config key. `renewal_pending`, `agreement_pending` and `order_fingerprint` are reserved metadata keys.
+- With statamic-entitlements, Composer now asks for 1.8.4 or later: update both together. Access is now granted inside a transaction, and older versions send `EntitlementGranted` before it is committed. A job queued by a listener could then miss the grant.
+- Schedule `payments:agreement-catch-up`. Nothing does it for you: without it an open renewal stays open, paid and without the access. See "Catching up what stayed open" in the README, also for the last instalment of a plan.
+
 ## 1.35.1 — 2026-12-22
 
 ### Fixed

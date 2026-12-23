@@ -3,10 +3,12 @@
 namespace Goldnead\StatamicPayments\Tests\Feature;
 
 use Goldnead\StatamicPayments\Contracts\HoldsStock;
+use Goldnead\StatamicPayments\Contracts\PaymentGateway;
 use Goldnead\StatamicPayments\Events\CheckoutAbandoned;
 use Goldnead\StatamicPayments\Events\PaymentFailed;
 use Goldnead\StatamicPayments\Events\PaymentPaid;
 use Goldnead\StatamicPayments\Events\StockUnavailableAfterPayment;
+use Goldnead\StatamicPayments\Gateways\MollieGateway;
 use Goldnead\StatamicPayments\Gateways\StripeGateway;
 use Goldnead\StatamicPayments\Models\Payment;
 use Goldnead\StatamicPayments\Models\PaymentItem;
@@ -15,8 +17,10 @@ use Goldnead\StatamicPayments\Support\Abandonment;
 use Goldnead\StatamicPayments\Support\Catalogue;
 use Goldnead\StatamicPayments\Support\Chargebacks;
 use Goldnead\StatamicPayments\Support\Checkout;
+use Goldnead\StatamicPayments\Support\CheckoutGuard;
 use Goldnead\StatamicPayments\Support\Discount;
 use Goldnead\StatamicPayments\Support\Fulfilment;
+use Goldnead\StatamicPayments\Support\ProviderUnavailable;
 use Goldnead\StatamicPayments\Support\Refunds;
 use Goldnead\StatamicPayments\Support\Shipping;
 use Goldnead\StatamicPayments\Support\Stock;
@@ -25,7 +29,13 @@ use Goldnead\StatamicPayments\Tests\TestCase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
+use Mollie\Api\Fake\MockMollieClient;
+use Mollie\Api\Fake\MockResponse;
+use Mollie\Api\Http\Requests\CancelPaymentRequest;
+use Mollie\Api\Http\Requests\GetPaymentRequest;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
+use PHPUnit\Framework\Attributes\TestWith;
 
 class StockTest extends TestCase
 {
@@ -49,9 +59,10 @@ class StockTest extends TestCase
         $this->stock = new FakeStock;
     }
 
-    private function order(): Payment
+    /** @param  array<string, string>  $buyer */
+    private function order(array $buyer = [], string $product = 'cd'): Payment
     {
-        return $this->checkout->start('cd', shipping: $this->pickup)->payment;
+        return $this->checkout->start($product, $buyer, shipping: $this->pickup)->payment;
     }
 
     private function pay(Payment $payment): void
@@ -377,6 +388,262 @@ class StockTest extends TestCase
         app(Abandonment::class)->sweep($payment->created_at->copy()->addMinutes(12));
         $this->assertSame($payment->id, $this->stock->held());
         app(Abandonment::class)->sweep($payment->created_at->copy()->addMinutes(13));
+        $this->assertNull($this->stock->held());
+    }
+
+    /** @var array{status:string, payment_status:string} What Stripe says about the checkout right now. */
+    private array $session = ['status' => 'open', 'payment_status' => 'unpaid'];
+
+    private bool $stripeDown = false;
+
+    /** @param  array<string, string>  $buyer */
+    private function stripeOrder(array $buyer = [], string $product = 'cd'): Payment
+    {
+        $this->app->instance(HoldsStock::class, $this->stock);
+        Http::preventStrayRequests();
+        Http::fake(function ($request) {
+            if ($this->stripeDown) {
+                return Http::response([], 503);
+            }
+            if (str_ends_with($request->url(), '/expire')) {
+                if ($this->session['status'] !== 'open') {
+                    return Http::response(['error' => ['message' => 'This session is not open.']], 400);
+                }
+                $this->session['status'] = 'expired';
+            }
+
+            return Http::response(['id' => 'cs_test_1', 'url' => 'https://checkout.stripe.test/1'] + $this->session);
+        });
+        $stripe = new StripeGateway('test', 'https://api.stripe.com');
+        $this->app->instance(PaymentGateway::class, $stripe);
+        $this->checkout = new Checkout($stripe, app(Catalogue::class));
+
+        return $this->order($buyer, $product);
+    }
+
+    /** @return array<string, array{string, string}> */
+    public static function submittedAtStripe(): array
+    {
+        return [
+            'paid in the other tab, webhook late' => ['paid', 'already_paid'],
+            'a direct debit that is settling' => ['unpaid', 'still_open'],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('submittedAtStripe')]
+    public function a_repeated_order_starts_no_second_payment(string $paymentStatus, string $reason): void
+    {
+        $buyer = ['email' => 'buyer@example.org'];
+        $earlier = $this->stripeOrder($buyer);
+        $this->session = ['status' => 'complete', 'payment_status' => $paymentStatus];
+        $this->travel(Checkout::REUSE_MINUTES + 1)->minutes();
+
+        $this->assertNull($this->checkout->start('cd', $buyer, shipping: $this->pickup, replaces: [$earlier]));
+        $this->assertSame(CheckoutGuard::message($reason), $this->checkout->refusal());
+        $this->assertSame(1, Payment::count());
+    }
+
+    #[Test]
+    #[TestWith(['cd'])]
+    #[TestWith(['audio'])]
+    public function a_settling_order_stays_one_payment_however_it_is_repeated(string $product): void
+    {
+        $buyer = ['email' => 'buyer@example.org', 'name' => 'Ada'];
+        $this->stripeOrder($buyer, $product);
+        $this->session = ['status' => 'complete', 'payment_status' => 'unpaid'];
+
+        // The rows as a shop reads them, fresh for every attempt.
+        $repeat = function (array $buyer, ?string $from = null) use ($product): void {
+            $this->travel(Checkout::REUSE_MINUTES + 1)->minutes();
+            $this->assertNull($this->checkout->start($product, $buyer, shipping: $this->pickup, cancelUrl: $from, replaces: Payment::all()));
+            $this->assertSame(CheckoutGuard::message('still_open'), $this->checkout->refusal());
+            $this->assertSame(1, Payment::count());
+        };
+
+        $repeat($buyer);
+        $repeat($buyer);
+        $repeat($buyer, '/kasse?von=mail');
+        $repeat(['name' => 'Ada Lovelace'] + $buyer);
+
+        // The reservation ends after days, a direct debit can take longer.
+        Stock::release(Payment::sole());
+        $repeat($buyer);
+    }
+
+    #[Test]
+    public function an_order_the_provider_keeps_open_leads_back_to_its_checkout_every_time(): void
+    {
+        $buyer = ['email' => 'buyer@example.org'];
+        $first = $this->order($buyer, 'audio');
+        $repeat = function (array $buyer, string $from): ?Payment {
+            $this->travel(Checkout::REUSE_MINUTES + 1)->minutes();
+
+            return $this->checkout->start('audio', $buyer, shipping: $this->pickup, cancelUrl: $from, replaces: Payment::all())?->payment;
+        };
+
+        foreach (['/kasse', '/kasse', '/kasse?von=mail'] as $from) {
+            $this->assertSame($first->id, $repeat($buyer, $from)?->id);
+        }
+
+        // Nobody can close it, but it can lapse by itself.
+        $this->gateway->markStatus($first->provider_id, Payment::STATUS_EXPIRED);
+        $second = $repeat($buyer, '/kasse');
+        $this->assertNotSame($first->id, $second?->id);
+
+        // A corrected name is frozen on the row, so it is a new purchase.
+        $this->assertNotSame($second->id, $repeat(['name' => 'Ada'] + $buyer, '/kasse')?->id);
+    }
+
+    #[Test]
+    #[TestWith(['cd'])]
+    #[TestWith(['audio'])]
+    public function an_order_the_provider_never_answered_is_asked_for_anew(string $product): void
+    {
+        $buyer = ['email' => 'buyer@example.org'];
+        $this->stripeDown = true;
+        rescue(fn () => $this->stripeOrder($buyer, $product), report: false);
+        $first = Payment::sole();
+        $this->assertSame(Payment::STATUS_INITIATED, $first->status);
+        $this->stripeDown = false;
+
+        // Nobody ever got an address to pay at, so the last copy is free again.
+        $this->travel(Checkout::REUSE_MINUTES + 1)->minutes();
+        Event::fake([PaymentFailed::class]);
+        $again = $this->checkout->start($product, $buyer, shipping: $this->pickup, replaces: Payment::all())?->payment;
+        $this->assertNotNull($again, (string) $this->checkout->refusal());
+        $this->assertNotSame($first->id, $again->id);
+        $this->assertSame($product === 'cd' ? $again->id : null, $this->stock->held());
+
+        // Ended and announced like one that expired: that frees a coupon it holds.
+        $this->assertSame(Payment::STATUS_EXPIRED, $first->refresh()->status);
+        Event::assertDispatchedTimes(PaymentFailed::class, 1);
+        Event::assertDispatched(PaymentFailed::class, fn ($event) => $event->payment->is($first));
+    }
+
+    #[Test]
+    public function a_payment_that_moved_on_meanwhile_is_not_ended_as_unanswered(): void
+    {
+        $payment = $this->stripeOrder();
+        Event::fake([PaymentFailed::class]);
+        $stale = (clone $payment)->forceFill(['status' => Payment::STATUS_INITIATED]);
+
+        $this->assertFalse(app(Fulfilment::class)->expireUnanswered($stale));
+        $this->assertSame(Payment::STATUS_OPEN, $stale->status);
+        $this->assertSame($payment->id, $this->stock->held());
+        Event::assertNotDispatched(PaymentFailed::class);
+    }
+
+    #[Test]
+    public function within_minutes_the_same_order_keeps_its_checkout(): void
+    {
+        $buyer = ['email' => 'buyer@example.org'];
+        $earlier = $this->stripeOrder($buyer);
+
+        $again = $this->checkout->start('cd', $buyer, shipping: $this->pickup, replaces: [$earlier]);
+        $this->assertSame($earlier->id, $again->payment->id);
+        $this->assertSame('open', $this->session['status']);
+    }
+
+    #[Test]
+    public function an_attempt_refused_at_the_door_leaves_the_earlier_checkout_open(): void
+    {
+        $buyer = ['email' => 'buyer@example.org'];
+        $earlier = $this->stripeOrder($buyer);
+        $this->travel(Checkout::REUSE_MINUTES + 1)->minutes();
+
+        config(['statamic-payments.protection.blocklist.emails' => ['buyer@example.org']]);
+        $this->assertNull($this->checkout->start('cd', $buyer, shipping: $this->pickup, replaces: [$earlier]));
+        $this->assertSame('open', $this->session['status']);
+        $this->assertSame($earlier->id, $this->stock->held());
+
+        // Only the door kept it: past the door it would have been closed.
+        $this->assertTrue($this->checkout->close($earlier));
+    }
+
+    #[Test]
+    public function closing_an_open_checkout_ends_it_at_stripe_and_frees_the_last_unit(): void
+    {
+        $payment = $this->stripeOrder();
+        $this->assertSame($payment->id, $this->stock->held());
+
+        $this->assertTrue($this->checkout->close($payment));
+
+        Http::assertSent(fn ($request) => $request->method() === 'POST' && str_ends_with($request->url(), '/v1/checkout/sessions/cs_test_1/expire'));
+        $this->assertSame(Payment::STATUS_EXPIRED, $payment->fresh()->status);
+        $this->assertSame('released', $payment->fresh()->stock_status);
+        $this->assertNull($this->stock->held());
+    }
+
+    #[Test]
+    public function closing_a_checkout_that_was_paid_meanwhile_fulfils_it_and_frees_nothing(): void
+    {
+        $payment = $this->stripeOrder();
+        $this->session = ['status' => 'complete', 'payment_status' => 'paid'];
+        Event::fake([PaymentPaid::class]);
+
+        $this->assertFalse($this->checkout->close($payment));
+        $this->assertFalse($this->checkout->close($payment->fresh()));
+
+        Event::assertDispatchedTimes(PaymentPaid::class, 1);
+        $this->assertTrue($payment->fresh()->isPaid());
+        $this->assertSame('committed', $payment->fresh()->stock_status);
+        $this->assertSame(1, $this->stock->commits);
+    }
+
+    #[Test]
+    public function an_outage_while_closing_frees_nothing(): void
+    {
+        $payment = $this->stripeOrder();
+        $this->stripeDown = true;
+
+        try {
+            $this->checkout->close($payment);
+            $this->fail();
+        } catch (ProviderUnavailable) {
+            $this->assertSame($payment->id, $this->stock->held());
+            $this->assertSame(Payment::STATUS_OPEN, $payment->fresh()->status);
+        }
+    }
+
+    #[Test]
+    public function a_checkout_no_gateway_can_close_stays_as_it_is(): void
+    {
+        $this->app->instance(HoldsStock::class, $this->stock);
+        $payment = $this->order();
+
+        $this->assertFalse($this->checkout->close($payment));
+        $this->assertSame($payment->id, $this->stock->held());
+    }
+
+    #[Test]
+    public function mollie_decides_whether_a_checkout_can_be_closed(): void
+    {
+        if (! class_exists(MockMollieClient::class)) {
+            $this->markTestSkipped('Mollie v2 lacks the mock client');
+        }
+        $this->app->instance(HoldsStock::class, $this->stock);
+        $payment = $this->order();
+        $payment->forceFill(['provider' => 'mollie', 'provider_id' => 'tr_example'])->save();
+        $remote = fn (string $status) => MockResponse::ok([
+            'resource' => 'payment', 'id' => 'tr_example', 'mode' => 'test', 'status' => $status,
+            'amount' => ['value' => '10.00', 'currency' => 'EUR'],
+            '_links' => ['self' => ['href' => 'https://api.mollie.com/v2/payments/tr_example', 'type' => 'application/hal+json']],
+        ]);
+
+        // Not cancelable with this method: still payable, so still reserved.
+        $this->app->instance(PaymentGateway::class, new MollieGateway(new MockMollieClient([
+            CancelPaymentRequest::class => MockResponse::error(422, 'Unprocessable Entity', 'The payment cannot be cancelled'),
+            GetPaymentRequest::class => $remote('open'),
+        ])));
+        $this->assertFalse($this->checkout->close($payment));
+        $this->assertSame($payment->id, $this->stock->held());
+
+        $this->app->instance(PaymentGateway::class, new MollieGateway(new MockMollieClient([
+            CancelPaymentRequest::class => $remote('canceled'),
+            GetPaymentRequest::class => $remote('canceled'),
+        ])));
+        $this->assertTrue($this->checkout->close($payment));
         $this->assertNull($this->stock->held());
     }
 

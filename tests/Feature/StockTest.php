@@ -496,6 +496,26 @@ class StockTest extends TestCase
     }
 
     #[Test]
+    #[TestWith(['cd'])]
+    #[TestWith(['audio'])]
+    public function an_order_the_provider_never_answered_is_asked_for_anew(string $product): void
+    {
+        $buyer = ['email' => 'buyer@example.org'];
+        $this->stripeDown = true;
+        rescue(fn () => $this->stripeOrder($buyer, $product), report: false);
+        $first = Payment::sole();
+        $this->assertSame(Payment::STATUS_INITIATED, $first->status);
+        $this->stripeDown = false;
+
+        // Nobody ever got an address to pay at, so the last copy is free again.
+        $this->travel(Checkout::REUSE_MINUTES + 1)->minutes();
+        $again = $this->checkout->start($product, $buyer, shipping: $this->pickup, replaces: Payment::all())?->payment;
+        $this->assertNotNull($again, (string) $this->checkout->refusal());
+        $this->assertNotSame($first->id, $again->id);
+        $this->assertSame($product === 'cd' ? $again->id : null, $this->stock->held());
+    }
+
+    #[Test]
     public function within_minutes_the_same_order_keeps_its_checkout(): void
     {
         $buyer = ['email' => 'buyer@example.org'];

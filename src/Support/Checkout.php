@@ -315,6 +315,15 @@ class Checkout
         // one starts. Behind the door, so a refused attempt ends nothing.
         $kept = false;
         foreach ($reused ? [] : $replaces as $earlier) {
+            // Never answered by the provider, so nobody has an address to pay
+            // at. A request it refuses would be refused again: ask anew.
+            if ($earlier->status === Payment::STATUS_INITIATED && $this->checkoutUrlOf($earlier) === null
+                && $earlier->created_at?->lt(Carbon::now()->subMinutes(self::REUSE_MINUTES))) {
+                Stock::release($earlier);
+
+                continue;
+            }
+
             if ($this->close($earlier)) {
                 continue;
             }
@@ -334,8 +343,8 @@ class Checkout
 
             $kept = true;
 
-            // Still payable, or the provider's answer got lost: the same order
-            // goes back there instead of becoming a second payment.
+            // Still payable, or the provider's answer got lost a moment ago: the
+            // same order goes back there instead of becoming a second payment.
             if ($orderKey !== null && ($earlier->meta['order_fingerprint'] ?? null) === $orderKey
                 && (! Stock::required($lines) || $earlier->stock_status === 'held')) {
                 $payment = $earlier;

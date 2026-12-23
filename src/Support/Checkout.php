@@ -210,6 +210,10 @@ class Checkout
             }
         }
 
+        // Diese Sitzung hat diese Kasse begonnen. Auch eine wiedergefundene
+        // Zahlung: der Schluessel enthaelt die Sitzung, siehe checkoutKey().
+        OfferLink::remember($payment);
+
         // Die erste Anfrage ist noch beim Anbieter. Kurz auf ihre Adresse
         // warten, statt dem Anbieter dieselbe Anfrage gleichzeitig zu stellen:
         // Mollie antwortet darauf mit 409.
@@ -359,6 +363,10 @@ class Checkout
             self::country($buyer['country'] ?? null),
             Brands::stampId(),
             Arr::except($details->onto([]), ['consent_at']),
+            // Address and basket can be guessed. Without the session, two
+            // browsers naming the same ones would share a payment, and with it
+            // the follow-up offers on its card (OfferLink).
+            ...(request()->hasSession() ? ['session' => request()->session()->getId()] : []),
         ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: $email);
     }
 

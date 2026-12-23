@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.32.1 — 2026-12-23
+
+Security release for sites on 1.32. It contains only this fix.
+
+### Security
+
+- One-click offers: the order link is now signed, names payment and product itself, expires after 60 minutes and works only in the browser session that started the checkout. A payment number alone no longer reaches a stored card.
+- Two browsers that name the same buyer and basket no longer share one open payment.
+
+### Upgrading
+
+- No migration, no new config key.
+- A template that builds the form itself must post to `{{ action }}` of `{{ payments:offer }}`. Posting `payment` and `product` to the bare route is refused.
+
 ## 1.32.0 — 2026-11-18
 
 ### Added

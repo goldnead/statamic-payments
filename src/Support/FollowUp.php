@@ -129,6 +129,24 @@ class FollowUp
     }
 
     /**
+     * This payment and every order it grew out of, the first one last.
+     *
+     * @return non-empty-list<int>
+     */
+    public function chain(Payment $payment): array
+    {
+        $ids = [(int) $payment->getKey()];
+        $parent = $payment->parent_payment_id;
+
+        while ($parent !== null && ! in_array((int) $parent, $ids, true)) {
+            $ids[] = (int) $parent;
+            $parent = Payment::query()->whereKey($parent)->value('parent_payment_id');
+        }
+
+        return $ids;
+    }
+
+    /**
      * Charge the accepted offer.
      *
      * Returns the new payment, or null if it was refused — and a refusal is the

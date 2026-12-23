@@ -266,6 +266,41 @@ class CpSubscriptionsScreenTest extends TestCase
         $this->assertSame('Paid', $row['payments'][0]['status_label']);
     }
 
+    /**
+     * The difference charged for a switch is no cycle, so it carries no
+     * `subscription_id`: that column is what counts instalments. The detail
+     * still has to show it, or the money taken for the switch is nowhere.
+     */
+    #[Test]
+    public function the_difference_charged_for_a_switch_is_listed_with_its_subscription(): void
+    {
+        $subscription = $this->subscription();
+        $other = $this->subscription(['email' => 'andere@example.com']);
+
+        Payment::create([
+            'provider' => 'fake', 'provider_id' => 'tr_zyklus_1', 'product' => 'mitgliedschaft',
+            'amount_cent' => 1900, 'currency' => 'EUR', 'status' => Payment::STATUS_PAID,
+            'subscription_id' => $subscription->id, 'created_at' => now()->subMonth(),
+        ]);
+        $difference = Payment::create([
+            'provider' => 'fake', 'provider_id' => 'tr_differenz', 'product' => 'ratenzahlung',
+            'amount_cent' => 700, 'currency' => 'EUR', 'status' => Payment::STATUS_PAID,
+            'customer_reference' => 'cst_1',
+            'meta' => ['proration' => true, 'subscription_change' => ['subscription_id' => $subscription->id]],
+        ]);
+        // What a finished switch writes, see `SubscriptionSwitches`.
+        $subscription->forceFill(['meta' => ['switches' => [
+            ['at' => now()->toIso8601String(), 'from' => 'mitgliedschaft', 'to' => 'ratenzahlung', 'proration_cent' => 700, 'proration_payment_id' => $difference->id],
+        ]]])->save();
+
+        $rows = collect($this->actingAs($this->user())->getJson('/cp/utilities/subscriptions')->json('data'))->keyBy('id');
+
+        // Newest first, the difference between the cycles where it belongs.
+        $this->assertSame(['7.00', '19.00'], array_column($rows[$subscription->id]['payments'], 'amount'));
+        // Same customer, other agreement: not theirs.
+        $this->assertSame([], $rows[$other->id]['payments']);
+    }
+
     #[Test]
     public function a_running_dunning_sequence_is_visible_on_the_row(): void
     {

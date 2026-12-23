@@ -611,6 +611,26 @@ class Fulfilment
         ];
     }
 
+    /**
+     * End a payment the provider never answered.
+     *
+     * Nobody got an address to pay at, so it ends like a checkout that expired
+     * and frees what it holds: the stock here, a coupon through `PaymentFailed`.
+     * False if it moved on meanwhile; the model then carries its current state.
+     */
+    public function expireUnanswered(Payment $payment): bool
+    {
+        $ended = Payment::query()->whereKey($payment->getKey())->where('status', Payment::STATUS_INITIATED)
+            ->update(['status' => Payment::STATUS_EXPIRED]) === 1;
+        $payment->refresh();
+
+        if ($ended) {
+            $this->recordUnpaid($payment, new RemotePayment((string) $payment->provider_id, Payment::STATUS_EXPIRED));
+        }
+
+        return $ended;
+    }
+
     protected function recordUnpaid(Payment $payment, RemotePayment $remote): void
     {
         if ($payment->isFulfilled()) {

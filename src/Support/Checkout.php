@@ -318,9 +318,8 @@ class Checkout
             // Never answered by the provider, so nobody has an address to pay
             // at. A request it refuses would be refused again: ask anew.
             if ($earlier->status === Payment::STATUS_INITIATED && $this->checkoutUrlOf($earlier) === null
-                && $earlier->created_at?->lt(Carbon::now()->subMinutes(self::REUSE_MINUTES))) {
-                Stock::release($earlier);
-
+                && $earlier->created_at?->lt(Carbon::now()->subMinutes(self::REUSE_MINUTES))
+                && app(Fulfilment::class)->expireUnanswered($earlier)) {
                 continue;
             }
 

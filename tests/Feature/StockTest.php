@@ -509,10 +509,29 @@ class StockTest extends TestCase
 
         // Nobody ever got an address to pay at, so the last copy is free again.
         $this->travel(Checkout::REUSE_MINUTES + 1)->minutes();
+        Event::fake([PaymentFailed::class]);
         $again = $this->checkout->start($product, $buyer, shipping: $this->pickup, replaces: Payment::all())?->payment;
         $this->assertNotNull($again, (string) $this->checkout->refusal());
         $this->assertNotSame($first->id, $again->id);
         $this->assertSame($product === 'cd' ? $again->id : null, $this->stock->held());
+
+        // Ended and announced like one that expired: that frees a coupon it holds.
+        $this->assertSame(Payment::STATUS_EXPIRED, $first->refresh()->status);
+        Event::assertDispatchedTimes(PaymentFailed::class, 1);
+        Event::assertDispatched(PaymentFailed::class, fn ($event) => $event->payment->is($first));
+    }
+
+    #[Test]
+    public function a_payment_that_moved_on_meanwhile_is_not_ended_as_unanswered(): void
+    {
+        $payment = $this->stripeOrder();
+        Event::fake([PaymentFailed::class]);
+        $stale = (clone $payment)->forceFill(['status' => Payment::STATUS_INITIATED]);
+
+        $this->assertFalse(app(Fulfilment::class)->expireUnanswered($stale));
+        $this->assertSame(Payment::STATUS_OPEN, $stale->status);
+        $this->assertSame($payment->id, $this->stock->held());
+        Event::assertNotDispatched(PaymentFailed::class);
     }
 
     #[Test]

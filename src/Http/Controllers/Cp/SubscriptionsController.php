@@ -126,23 +126,24 @@ class SubscriptionsController extends CpController
      * The difference charged for a switch, among the payments of its agreement.
      *
      * It is no cycle, so it carries no `subscription_id` (that column is what
-     * counts instalments) and the relation does not find it. The agreement
-     * names it in `meta`, so one lookup by key covers the whole page.
+     * counts instalments) and the relation does not find it. Asked of the
+     * payment, which names its agreement from the first moment, and not of
+     * `meta.switches`: a switch finished by the sweep, released to the old
+     * product or left without an answer never lists its charge there.
      *
      * @param  Collection<int, Subscription>  $subscriptions
      */
     protected function addSwitchDifferences(Collection $subscriptions): void
     {
-        $ids = $subscriptions->mapWithKeys(fn (Subscription $subscription) => [
-            $subscription->getKey() => $subscription->differencePaymentIds(),
-        ]);
-
-        $differences = Payment::query()->whereKey($ids->flatten()->unique()->all())->get();
+        $differences = Payment::query()
+            ->whereIn('meta->subscription_change->subscription_id', $subscriptions->modelKeys())
+            ->get()
+            ->groupBy(fn (Payment $payment) => (int) data_get($payment->meta, 'subscription_change.subscription_id'));
 
         foreach ($subscriptions as $subscription) {
-            $own = $differences->whereIn('id', $ids[$subscription->getKey()]);
+            $own = $differences->get($subscription->getKey());
 
-            if ($own->isNotEmpty()) {
+            if ($own !== null) {
                 $subscription->setRelation('payments', $subscription->payments->merge($own)
                     ->sortBy([['created_at', 'desc'], ['id', 'desc']])->values());
             }

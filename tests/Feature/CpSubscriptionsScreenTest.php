@@ -282,17 +282,14 @@ class CpSubscriptionsScreenTest extends TestCase
             'amount_cent' => 1900, 'currency' => 'EUR', 'status' => Payment::STATUS_PAID,
             'subscription_id' => $subscription->id, 'created_at' => now()->subMonth(),
         ]);
-        $difference = Payment::create([
+        // Nothing in the agreement's own `meta`: a switch the sweep finished, or
+        // one released to the old product, leaves no trace there.
+        Payment::create([
             'provider' => 'fake', 'provider_id' => 'tr_differenz', 'product' => 'ratenzahlung',
             'amount_cent' => 700, 'currency' => 'EUR', 'status' => Payment::STATUS_PAID,
             'customer_reference' => 'cst_1',
             'meta' => ['proration' => true, 'subscription_change' => ['subscription_id' => $subscription->id]],
         ]);
-        // What a finished switch writes, see `SubscriptionSwitches`.
-        $subscription->forceFill(['meta' => ['switches' => [
-            ['at' => now()->toIso8601String(), 'from' => 'mitgliedschaft', 'to' => 'ratenzahlung', 'proration_cent' => 700, 'proration_payment_id' => $difference->id],
-        ]]])->save();
-
         $rows = collect($this->actingAs($this->user())->getJson('/cp/utilities/subscriptions')->json('data'))->keyBy('id');
 
         // Newest first, the difference between the cycles where it belongs.

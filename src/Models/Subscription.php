@@ -229,22 +229,6 @@ class Subscription extends Model
         return $this->hasMany(Payment::class);
     }
 
-    /**
-     * Payments charged as the difference of a switch, finished or under way.
-     *
-     * @return list<int>
-     */
-    public function differencePaymentIds(): array
-    {
-        $meta = is_array($this->meta) ? $this->meta : [];
-        $switches = [...array_values((array) ($meta['switches'] ?? [])), $meta['switching'] ?? null];
-
-        return array_values(array_unique(array_filter(array_map(
-            fn ($switch) => (int) (is_array($switch) ? ($switch['proration_payment_id'] ?? 0) : 0),
-            $switches,
-        ))));
-    }
-
     /** Whether the provider will still charge this. */
     public function isLive(): bool
     {

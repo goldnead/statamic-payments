@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Control Panel, subscriptions: the difference charged for a switch is listed among the payments of its subscription, also when the switch was finished by the sweep or released to the old product. Before, that money was not shown anywhere on the subscription.
+
+### Upgrading
+
+- No migration, no new config key.
+
 ## 1.35.1 — 2026-12-22
 
 ### Fixed

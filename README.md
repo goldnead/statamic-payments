@@ -121,7 +121,8 @@ leaves a paid order undelivered with nothing in the log.
 A site that sells for others, each on an account of their own (Mollie Connect), registers its own
 adapter as above and writes the seller's name into the payment's `meta` as `sold_by`. Such a payment
 is fulfilled and refunded like any other, but it is not this site's sale: the revenue figures leave
-it out, and its buyer is not sent to LeadHub.
+it out, and its buyer is not sent to LeadHub. Somebody who is a contact already still has it in their
+timeline and totals there, because LeadHub also reads the payments itself (as of 2.19).
 
 ### What is not in here
 

@@ -403,6 +403,12 @@ class MollieGateway implements ClosesCheckout, ListsSubscriptions, MandateGatewa
         }
     }
 
+    /** An adapter for somebody else's account says here that it was not this site's key. */
+    protected function keyRejected(string $providerId, int $status): void
+    {
+        RejectedKey::report('Mollie', 'MOLLIE_KEY', ['provider_id' => $providerId, 'status' => $status]);
+    }
+
     public function fetch(string $providerId): RemotePayment
     {
         try {
@@ -423,10 +429,7 @@ class MollieGateway implements ClosesCheckout, ListsSubscriptions, MandateGatewa
             // Also „spaeter nochmal", laut: bis der Schluessel stimmt, hat
             // Mollie noch 26 Stunden Wiederholungen uebrig.
             if ($e instanceof ApiException && in_array((int) $e->getCode(), [401, 403], true)) {
-                RejectedKey::report('Mollie', 'MOLLIE_KEY', [
-                    'provider_id' => $providerId,
-                    'status' => (int) $e->getCode(),
-                ]);
+                $this->keyRejected($providerId, (int) $e->getCode());
 
                 throw new ProviderUnavailable("statamic-payments: Mollie rejected the API key for [{$providerId}] ({$e->getCode()}): {$e->getMessage()}", 0, $e);
             }
@@ -441,7 +444,7 @@ class MollieGateway implements ClosesCheckout, ListsSubscriptions, MandateGatewa
         $amount = $payment->amountRefunded ?? null;
         $check = isset($amount->value) && Money::toMinorUnits((string) $amount->value, (string) ($amount->currency ?? '')) > 0;
         $history = [];
-        if ($check || Payment::query()->where('provider', 'mollie')->where('provider_id', $payment->id)
+        if ($check || Payment::query()->where('provider', $this->provider())->where('provider_id', $payment->id)
             ->where(fn ($q) => $q->where('refunded_cent', '>', 0)
                 ->orWhereIn('id', DB::table('payment_refund_requests')->select('payment_id')))->exists()) {
             $history = $this->refundsFor((string) $payment->id, true);

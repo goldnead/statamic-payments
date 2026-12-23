@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.37.0 — 2026-12-23
+
+### Added
+
+- A host's own Mollie adapter, registered under its own handle with `Gateways::register()` for accounts that are not this site's (Mollie Connect), can refund: `RefundRequests::enabled()` accepts its payments, and a failed refund on such an account is noticed. Before, both only worked for the handle `mollie`.
+- `meta.sold_by` on a payment names somebody else as the seller. Such a payment is left out of the revenue figures, and its buyer is not sent to LeadHub.
+
+### Fixed
+
+- A database error while the provider was being asked about a payment was answered like an unknown payment, with a 200. The provider stopped calling, and the news was lost. It is answered with a 500 now, and the provider calls again.
+
+### Upgrading
+
+- No migration, no new config key.
+
 ## 1.36.1 — 2026-12-23
 
 ### Fixed

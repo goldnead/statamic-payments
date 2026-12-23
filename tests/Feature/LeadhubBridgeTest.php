@@ -131,6 +131,19 @@ class LeadhubBridgeTest extends TestCase
         $this->assertSame('statamic-payments', $eintrag['source']);
     }
 
+    /** `meta.sold_by`: neither the buyer nor the money is this site's. */
+    #[Test]
+    public function a_buyer_of_somebody_else_stays_out_of_the_crm(): void
+    {
+        $payment = $this->payment(['meta' => ['sold_by' => 'Chor Klangfarben'], 'refunded_cent' => 500, 'refunded_at' => now()]);
+
+        PaymentPaid::dispatch($payment);
+        PaymentRefunded::dispatch($payment, 500, false);
+
+        $this->assertSame([], $this->crm->ingested);
+        $this->assertSame([], $this->crm->revenue);
+    }
+
     /**
      * The campaign travels under the key the CRM actually reads.
      *

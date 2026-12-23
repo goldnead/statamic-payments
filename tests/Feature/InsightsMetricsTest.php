@@ -645,6 +645,32 @@ class InsightsMetricsTest extends TestCase
         $this->assertSame(7.5, (new RefundRate)->value($frage), 'and so is the rate');
     }
 
+    /** `meta.sold_by`: the money went to somebody else's account and was never this site's. */
+    #[Test]
+    public function what_somebody_else_sold_is_not_this_sites_revenue(): void
+    {
+        $this->fixture();
+        $rows = fn () => array_sum(array_column((new RevenueGross)->breakdown($this->metricQuery(), 'product', 10), 'value'));
+        $before = $rows();
+
+        $choir = $this->payment([
+            'provider' => 'mollie-connect',
+            'amount_cent' => 5000,
+            'meta' => ['sold_by' => 'Chor Klangfarben'],
+            'paid_at' => '2026-08-16 10:00:00',
+            'refunded_cent' => 1000,
+            'refunded_at' => '2026-08-17 10:00:00',
+        ]);
+        $this->item($choir, 'ticket', 'Karte', 5000);
+
+        $frage = $this->metricQuery();
+
+        $this->assertSame(6700, (new RevenueGross)->value($frage));
+        $this->assertSame(500, (new Refunded)->value($frage));
+        $this->assertSame(3, (new Orders)->value($frage));
+        $this->assertSame($before, $rows(), 'nor in the split by product, which has a query of its own');
+    }
+
     // -- Over time ----------------------------------------------------------
 
     /**

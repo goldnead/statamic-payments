@@ -116,6 +116,14 @@ A handle nobody registered **throws**. That is deliberate: quietly handing it to
 is how a webhook from the second provider gets asked about by the first, is told "not mine", and
 leaves a paid order undelivered with nothing in the log.
 
+### Money that goes to somebody else
+
+A site that sells for others, each on an account of their own (Mollie Connect), registers its own
+adapter as above and writes the seller's name into the payment's `meta` as `sold_by`. Such a payment
+is fulfilled and refunded like any other, but it is not this site's sale: the revenue figures leave
+it out, and its buyer is not sent to LeadHub. Somebody who is a contact already still has it in their
+timeline and totals there, because LeadHub also reads the payments itself (as of 2.19).
+
 ### What is not in here
 
 No payment-method picker, no wallet buttons, no Klarna logic. Which methods a buyer sees is decided

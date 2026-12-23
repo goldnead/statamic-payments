@@ -42,6 +42,10 @@ class Refunds
                 ->where('reference', $refund['id'])->where('amount_cent', $refund['amount'])
                 ->whereNull('reversed_at')->lockForUpdate()->first();
             if (! $booking) {
+                // `rollBack()` may have deleted it after its event threw. What
+                // it had been covering is then still missing from the books.
+                $this->bookHidden($payment);
+
                 return;
             }
 
@@ -53,6 +57,7 @@ class Refunds
             $amount = min($booking->booked_cent ?? $booking->amount_cent, max(0, $fresh->refunded_cent - $other));
             $meta = $this->withReferences($fresh);
             $meta['refunds'] = array_values(array_diff($meta['refunds'], [$refund['id']]));
+            $wasFull = $fresh->refunded_cent >= $fresh->amount_cent;
             $remaining = $fresh->refunded_cent - $amount;
             $fresh->forceFill([
                 'meta' => $meta,
@@ -64,7 +69,50 @@ class Refunds
                 RefundReversed::dispatch($fresh, $refund['id'], $amount,
                     $booking->lines ? json_decode($booking->lines, true, flags: JSON_THROW_ON_ERROR) : null, $booking->id);
             }
+
+            $this->bookHidden($payment);
+
+            // Restoring access is a human decision, as after a won dispute. Said
+            // once, because only this delivery finds the booking.
+            if ($amount > 0 && $wasFull && $fresh->isFulfilled() && $fresh->refresh()->refunded_cent < $fresh->amount_cent) {
+                Log::warning('statamic-payments: a full refund failed after delivery. The money stayed here, but access withdrawn for it is still withdrawn.', [
+                    'payment_id' => $payment->id,
+                    'refund' => $refund['id'],
+                ]);
+            }
         });
+    }
+
+    /**
+     * Book what the failed refund had been covering.
+     *
+     * A second refund announced while the first still filled the payment was
+     * claimed with less than its amount, down to zero. Its claim turns every
+     * later announcement away, so the missing part is booked here or never.
+     *
+     * Inside the caller's transaction, events included: a listener that throws
+     * undoes the reversal too, and the redelivery does both again. Rows without
+     * `booked_cent` predate the column and are left alone.
+     */
+    private function bookHidden(Payment $payment): void
+    {
+        $hidden = DB::table('payment_refunds')->where('payment_id', $payment->id)->whereNull('reversed_at')
+            ->whereColumn('booked_cent', '<', 'amount_cent')->orderBy('id')->lockForUpdate()->get();
+
+        foreach ($hidden as $row) {
+            $booked = $this->book($payment, $row->amount_cent - $row->booked_cent);
+            if ($booked <= 0) {
+                return;
+            }
+
+            DB::table('payment_refunds')->where('id', $row->id)->update(['booked_cent' => $row->booked_cent + $booked]);
+
+            // A pending event is still to be sent and will carry the new total.
+            if (! $row->event_pending) {
+                $fresh = Payment::query()->findOrFail($payment->id);
+                PaymentRefunded::dispatch($fresh, $booked, $fresh->refunded_cent >= $fresh->amount_cent, null, $row->id);
+            }
+        }
     }
 
     /** @param array{id:string,amount:int,token?:string} $refund */
@@ -210,10 +258,15 @@ class Refunds
         try {
             DB::transaction(function () use ($payment, $betrag, $reference): void {
                 Payment::query()->lockForUpdate()->findOrFail($payment->id);
-                if (! DB::table('payment_refunds')->where('payment_id', $payment->id)
-                    ->where('reference', mb_substr((string) $reference, 0, 191))->where('event_pending', true)->exists()) {
+                $row = DB::table('payment_refunds')->where('payment_id', $payment->id)
+                    ->where('reference', mb_substr((string) $reference, 0, 191))->where('event_pending', true)
+                    ->lockForUpdate()->first();
+                if (! $row) {
                     return;
                 }
+                // What is booked now, not what was booked when the event went
+                // out: `bookHidden()` may have added to it since.
+                $betrag = (int) ($row->booked_cent ?? $betrag);
                 Payment::query()
                     ->whereKey($payment->getKey())
                     ->where('refunded_cent', '>=', $betrag)

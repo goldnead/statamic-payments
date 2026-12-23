@@ -94,9 +94,11 @@ class StripeWebhookController
             // have: the event id stays claimed, so the delivery never returns —
             // and neither does the Resend button, which sends the same id into
             // the same claim. The buyer paid and the order sits there.
-            if (! $refund) {
-                $this->release($id);
-            }
+            //
+            // For refunds too: this run did not save the id, but a twin of the
+            // same delivery may have, on the strength of a claim this run has
+            // just given back. Working through it again changes nothing.
+            $this->release($id);
 
             Log::warning('statamic-payments: Stripe could not be asked about this event; it was left for redelivery.', [
                 'event' => $id,
@@ -109,9 +111,7 @@ class StripeWebhookController
             // The claim is released, not held. Holding it would be "at most
             // once", whose failure mode is a buyer who paid and got nothing,
             // silently, for ever.
-            if (! $refund) {
-                $this->release($id);
-            }
+            $this->release($id);
 
             throw $e;
         }
@@ -357,8 +357,11 @@ class StripeWebhookController
         }
         // Events can arrive out of order. Always read the current outcome.
         $refund = $gateway->fetchRefund($id);
-        if (($refund['id'] ?? null) !== $id || ! is_string($charge = $refund['charge'] ?? null)
-            || ! is_int($amount = $refund['amount'] ?? null) || $amount <= 0) {
+        if (($refund['id'] ?? null) !== $id || ! is_int($amount = $refund['amount'] ?? null) || $amount <= 0) {
+            throw new ProviderUnavailable('statamic-payments: Stripe sent a refund that cannot be read.');
+        }
+        // A refund without a charge is a valid answer, just not about an order.
+        if (! is_string($charge = $refund['charge'] ?? null)) {
             return;
         }
         $this->refund($gateway, ['id' => $charge, 'payment_intent' => $refund['payment_intent'] ?? null], $refund);
@@ -423,6 +426,41 @@ class StripeWebhookController
                     $refunds->fromProvider($payment, $row);
                 } elseif (in_array($changed['status'] ?? null, ['failed', 'canceled'], true)) {
                     $refunds->releaseFailed($payment, $row);
+
+                    if (! $this->awaitsFulfilment($payment)) {
+                        return;
+                    }
+
+                    // The full refund held fulfilment back, and the event that
+                    // reported the payment is used up: only this delivery can
+                    // catch up.
+                    //
+                    // Decided on the row, not on whether this call reversed
+                    // something. After an outage or a throwing listener the
+                    // reversal is already stored and the redelivery still has
+                    // to fulfil. A payment that is still open is left to its
+                    // own event.
+                    //
+                    // Another refund may have succeeded with its event still on
+                    // the way. Booked first, so the claim sees it. Asked for
+                    // the whole list, because only that form refuses an entry
+                    // it cannot read instead of skipping it.
+                    foreach ($gateway->refundsFor($chargeId, true) as $refund) {
+                        if (empty($refund['pending']) && empty($refund['failed'])) {
+                            $refunds->fromProvider($payment, $refund);
+                        }
+                    }
+
+                    app()->makeWith(Fulfilment::class, ['gateway' => $gateway])->onlyFulfil()->handle((string) $payment->provider_id);
+
+                    // `handle()` stays quiet when Stripe does not say `paid` or
+                    // does not know the id. Here that is no answer: the row
+                    // says it was paid, and this event is the last one coming.
+                    if ($this->awaitsFulfilment($payment)) {
+                        throw new ProviderUnavailable('statamic-payments: the refund failed, but the payment could not be fulfilled.');
+                    }
+                } elseif (! in_array($changed['status'] ?? null, ['pending', 'requires_action'], true)) {
+                    throw new ProviderUnavailable('statamic-payments: Stripe named no known status for this refund.');
                 }
 
                 return;
@@ -432,6 +470,19 @@ class StripeWebhookController
                 $refunds->fromProvider($payment, $refund);
             }
         });
+    }
+
+    /**
+     * Paid, money still here, nothing delivered. Read from the row, not from the caller.
+     *
+     * @phpstan-impure
+     */
+    private function awaitsFulfilment(Payment $payment): bool
+    {
+        $fresh = $payment->fresh();
+
+        return $fresh !== null && $fresh->isPaid() && ! $fresh->isFulfilled() && $fresh->charged_back_at === null
+            && $fresh->refunded_cent < $fresh->amount_cent;
     }
 
     /**

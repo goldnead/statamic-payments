@@ -14,6 +14,8 @@ return [
     'refused_physical_follow_up' => 'Für diesen Artikel ist eine Versandart erforderlich. Bitte starten Sie eine neue Bestellung.',
     'refused_shipping_changed' => 'Der Warenkorb hat sich geändert. Bitte starten Sie eine neue Bestellung, um den Versand neu zu berechnen.',
     'refused_stock' => 'Ein Artikel ist in der gewünschten Menge nicht mehr verfügbar.',
+    'refused_already_paid' => 'Ihre Bestellung ist schon bezahlt. Die Bestätigung kommt per E-Mail.',
+    'refused_still_open' => 'Zu Ihrer Bestellung läuft noch eine Zahlung. Damit Sie nicht doppelt zahlen, starten wir keine zweite. Bitte versuchen Sie es später noch einmal.',
     'refused_shipping' => 'Bitte wählen Sie eine Versandart.',
     'refused_shipping_address' => 'Bitte geben Sie eine Lieferanschrift an.',
     'refused_country' => 'Dieses Angebot ist in Ihrem Land leider nicht erhältlich.',

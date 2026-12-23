@@ -13,6 +13,8 @@ return [
     'refused_physical_follow_up' => 'Physical products require shipping. Please start a new checkout.',
     'refused_shipping_changed' => 'Your basket has changed. Please start a new checkout to calculate shipping.',
     'refused_stock' => 'An item is no longer available in the requested quantity.',
+    'refused_already_paid' => 'Your order is already paid. The confirmation will arrive by email.',
+    'refused_still_open' => 'A payment for your order is still in progress. We are not starting a second one, so you do not pay twice. Please try again later.',
     'refused_shipping' => 'Please choose a shipping method.',
     'refused_shipping_address' => 'Please enter a shipping address.',
     'refused_country' => 'This offer is not available in your country.',

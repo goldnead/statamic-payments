@@ -2,6 +2,7 @@
 
 namespace Goldnead\StatamicPayments\Gateways;
 
+use Goldnead\StatamicPayments\Contracts\ClosesCheckout;
 use Goldnead\StatamicPayments\Contracts\ListsSubscriptions;
 use Goldnead\StatamicPayments\Contracts\PausesSubscriptions;
 use Goldnead\StatamicPayments\Contracts\ReadsCardExpiry;
@@ -53,7 +54,7 @@ use RuntimeException;
  * **Which payment methods appear is the Stripe account's business**, exactly as
  * it is Mollie's. No method picker, no wallet buttons, nothing set here.
  */
-class StripeGateway implements ListsSubscriptions, PausesSubscriptions, ReadsCardExpiry, RefundGateway, RefundHistory, SubscriptionGateway, UpdatesSubscriptions
+class StripeGateway implements ClosesCheckout, ListsSubscriptions, PausesSubscriptions, ReadsCardExpiry, RefundGateway, RefundHistory, SubscriptionGateway, UpdatesSubscriptions
 {
     /**
      * Pinned, so Stripe changing its default shape is a decision and not a Tuesday.
@@ -180,6 +181,22 @@ class StripeGateway implements ListsSubscriptions, PausesSubscriptions, ReadsCar
             providerId: (string) ($session['id'] ?? ''),
             checkoutUrl: $url,
         );
+    }
+
+    /** @see https://docs.stripe.com/api/checkout/sessions/expire */
+    public function closeCheckout(string $providerId): void
+    {
+        if (! str_starts_with($providerId, 'cs_')) {
+            return;
+        }
+
+        try {
+            $this->post('/v1/checkout/sessions/'.rawurlencode($providerId).'/expire', []);
+        } catch (ProviderUnavailable $e) {
+            throw $e;
+        } catch (RuntimeException) {
+            // Not open any more: paid, or expired by itself. The session says which.
+        }
     }
 
     /**

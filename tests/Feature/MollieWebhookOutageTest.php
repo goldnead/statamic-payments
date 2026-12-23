@@ -2,11 +2,13 @@
 
 namespace Goldnead\StatamicPayments\Tests\Feature;
 
+use Goldnead\StatamicPayments\Contracts\PaymentGateway;
 use Goldnead\StatamicPayments\Events\PaymentPaid;
 use Goldnead\StatamicPayments\Gateways\MollieGateway;
 use Goldnead\StatamicPayments\Support\Checkout;
 use Goldnead\StatamicPayments\Support\ProviderUnavailable;
 use Goldnead\StatamicPayments\Tests\TestCase;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\Event;
 use Mollie\Api\Exceptions\NotFoundException;
 use Mollie\Api\Exceptions\RetryableNetworkRequestException;
@@ -50,6 +52,19 @@ class MollieWebhookOutageTest extends TestCase
 
         $this->assertTrue($payment->fresh()->isFulfilled());
         Event::assertDispatchedTimes(PaymentPaid::class, 1);
+    }
+
+    /** An adapter looks things up here before it asks. "Database is locked" is not "unknown payment". */
+    #[Test]
+    public function a_database_that_is_busy_makes_the_webhook_answer_5xx(): void
+    {
+        $payment = app(Checkout::class)->start('noten-paket', ['email' => 'kaeufer@example.com'])->payment;
+        $gateway = \Mockery::mock(PaymentGateway::class);
+        $gateway->allows('provider')->andReturn('mollie');
+        $gateway->allows('fetch')->andThrow(new QueryException('testing', 'select 1', [], new \PDOException('database is locked')));
+        $this->app->instance(PaymentGateway::class, $gateway);
+
+        $this->postJson('/!/statamic-payments/webhook', ['id' => $payment->provider_id])->assertStatus(500);
     }
 
     #[Test]

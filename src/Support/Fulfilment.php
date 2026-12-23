@@ -13,6 +13,7 @@ use Goldnead\StatamicPayments\Models\PaymentItem;
 use Goldnead\StatamicPayments\Models\Subscription;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use PDOException;
 use Throwable;
 
 /**
@@ -321,6 +322,10 @@ class Fulfilment
             //
             // So a gateway that says "ask again later" is allowed to say it,
             // and the caller decides what to do about it.
+            throw $e;
+        } catch (PDOException $e) {
+            // This site's own database, asked on the way by an adapter. It says
+            // nothing about the payment either, and a 200 would end the retries.
             throw $e;
         } catch (Throwable $e) {
             // Most often a 404 for an id this account never issued, which is

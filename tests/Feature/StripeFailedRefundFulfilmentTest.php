@@ -736,11 +736,12 @@ class StripeFailedRefundFulfilmentTest extends TestCase
         $this->assertSame(1, $this->openGrants());
     }
 
+    /** Fails at the write: since entitlements 1.8.4 its events wait for the commit. */
     #[Test]
     public function a05b_a_deadlock_around_the_grant_is_retried_instead_of_lost(): void
     {
         $attempts = 0;
-        Event::listen(EntitlementGranted::class, function () use (&$attempts) {
+        Entitlement::creating(function () use (&$attempts) {
             if (++$attempts === 1) {
                 throw new RuntimeException('Deadlock found when trying to get lock');
             }
@@ -752,6 +753,17 @@ class StripeFailedRefundFulfilmentTest extends TestCase
 
         $this->pay()->assertOk();
         $this->assertSame(1, $this->openGrants());
+    }
+
+    #[Test]
+    public function a05c_an_ordinary_failure_while_writing_the_grant_is_only_logged(): void
+    {
+        Entitlement::creating(fn () => throw new RuntimeException('disk full'));
+
+        $this->pay()->assertOk();
+
+        $this->assertNotNull($this->payment->fresh()->fulfilled_at);
+        $this->assertSame(0, Entitlement::count());
     }
 
     #[Test]

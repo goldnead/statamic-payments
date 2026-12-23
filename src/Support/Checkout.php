@@ -308,12 +308,22 @@ class Checkout
         // Zeile an, die andere findet sie. Ein eindeutiger Index statt einer
         // Sperre, weil `lockForUpdate()` unter SQLite nichts tut.
         $checkoutKey = $keyFor($cancelUrl);
+
+        // Address and basket can be guessed. Without the session, two browsers
+        // naming the same ones would share a payment, and with it the follow-up
+        // offers on its card (OfferLink). Not part of `$orderKey`: a login gives
+        // the session a new id, and the same cart must still find its payment.
+        if ($checkoutKey !== null && request()->hasSession()) {
+            $checkoutKey = hash('sha256', $checkoutKey.request()->session()->getId());
+        }
+
         $payment = $checkoutKey !== null ? $this->reusableCheckout($checkoutKey, Stock::required($lines)) : null;
         $reused = $payment !== null;
 
         // One order, one payment: what this buyer left open ends before a new
         // one starts. Behind the door, so a refused attempt ends nothing.
         $kept = false;
+        $fromCart = false;
         foreach ($reused ? [] : $replaces as $earlier) {
             // Never answered by the provider, so nobody has an address to pay
             // at. A request it refuses would be refused again: ask anew.
@@ -347,7 +357,7 @@ class Checkout
             if ($orderKey !== null && ($earlier->meta['order_fingerprint'] ?? null) === $orderKey
                 && (! Stock::required($lines) || $earlier->stock_status === 'held')) {
                 $payment = $earlier;
-                $reused = true;
+                $reused = $fromCart = true;
             }
         }
 
@@ -367,6 +377,14 @@ class Checkout
 
                 return null;
             }
+        }
+
+        // Diese Sitzung hat diese Kasse begonnen. Auch eine ueber den Schluessel
+        // wiedergefundene Zahlung: er enthaelt die Sitzung. Was der Aufrufer in
+        // `$replaces` nennt, belegt das nicht; war es dieser Browser, steht die
+        // Zahlung schon in seiner Sitzung.
+        if (! $fromCart) {
+            OfferLink::remember($payment);
         }
 
         // Die erste Anfrage ist noch beim Anbieter. Kurz auf ihre Adresse

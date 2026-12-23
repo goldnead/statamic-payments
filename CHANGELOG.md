@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.37.1 — 2026-12-24
+
+Security release for sites on 1.33 to 1.37. It contains only the fix that 1.32.1 brought to 1.32.
+
+### Security
+
+- One-click offers: the order link is now signed, names payment and product itself, expires after 60 minutes and works only in the browser session that started the checkout. A payment number alone no longer reaches a stored card.
+- Two browsers that name the same buyer and basket no longer share one open payment.
+
+### Upgrading
+
+- No migration, no new config key.
+- A template that builds the form itself must post to `{{ action }}` of `{{ payments:offer }}`. Posting `payment` and `product` to the bare route is refused.
+
 ## 1.37.0 — 2026-12-23
 
 ### Added
@@ -136,6 +150,20 @@
 - Add `refund.updated` and `refund.failed` to your Stripe webhook so pending refunds can settle and failed requests can be released.
 - Grant `refund payments` to staff who may issue refunds in the CP. On multi-brand sites the active brand must own the payment.
 - The `shipping:` prefix is now reserved for shipping lines. Rename any product handles that use it.
+
+## 1.32.1 — 2026-12-23
+
+Security release for sites on 1.32. It contains only this fix.
+
+### Security
+
+- One-click offers: the order link is now signed, names payment and product itself, expires after 60 minutes and works only in the browser session that started the checkout. A payment number alone no longer reaches a stored card.
+- Two browsers that name the same buyer and basket no longer share one open payment.
+
+### Upgrading
+
+- No migration, no new config key.
+- A template that builds the form itself must post to `{{ action }}` of `{{ payments:offer }}`. Posting `payment` and `product` to the bare route is refused.
 
 ## 1.32.0 — 2026-11-18
 

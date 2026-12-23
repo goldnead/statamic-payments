@@ -70,9 +70,6 @@ cheaper than the alternative.
   {{ else }}
     <form method="POST" action="{{ action }}">
         {{ csrf_field }}
-        <input type="hidden" name="payment" value="{{ payment_id }}">
-        <input type="hidden" name="product" value="{{ product }}">
-
         <h2>{{ name }}</h2>
         <p>{{ amount }} {{ currency }} inkl. MwSt. Sofort verfügbar.</p>
 
@@ -95,7 +92,10 @@ order button for an offer that is not on the table, or one that has already been
 taken.
 
 The tag yields **nothing** unless the offer may actually be made: follow-ups
-switched on, this payment paid, and a stored agreement behind it. A page that
+switched on, this payment paid, a stored agreement behind it, and the page open
+in the browser session that started the checkout. `{{ action }}` is a signed
+link that names payment and product and works for 60 minutes in that session
+only; hidden fields for them are ignored. Do not cache the page. A page that
 showed the offer and then failed at the till would be worse than a page that
 never showed it.
 

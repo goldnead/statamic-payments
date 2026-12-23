@@ -441,7 +441,7 @@ class MollieGateway implements ClosesCheckout, ListsSubscriptions, MandateGatewa
         $amount = $payment->amountRefunded ?? null;
         $check = isset($amount->value) && Money::toMinorUnits((string) $amount->value, (string) ($amount->currency ?? '')) > 0;
         $history = [];
-        if ($check || Payment::query()->where('provider', 'mollie')->where('provider_id', $payment->id)
+        if ($check || Payment::query()->where('provider', $this->provider())->where('provider_id', $payment->id)
             ->where(fn ($q) => $q->where('refunded_cent', '>', 0)
                 ->orWhereIn('id', DB::table('payment_refund_requests')->select('payment_id')))->exists()) {
             $history = $this->refundsFor((string) $payment->id, true);

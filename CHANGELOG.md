@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- A host's own Mollie adapter, registered under its own handle with `Gateways::register()` for accounts that are not this site's (Mollie Connect), can refund: `RefundRequests::enabled()` accepts its payments, and a failed refund on such an account is noticed. Before, both only worked for the handle `mollie`.
+
+### Upgrading
+
+- No migration, no new config key.
+
 ## 1.36.1 — 2026-12-23
 
 ### Fixed

@@ -4,6 +4,7 @@ namespace Goldnead\StatamicPayments\Support;
 
 use Goldnead\StatamicPayments\Contracts\RefundGateway;
 use Goldnead\StatamicPayments\Contracts\RefundHistory;
+use Goldnead\StatamicPayments\Gateways\MollieGateway;
 use Goldnead\StatamicPayments\Models\Payment;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
@@ -26,8 +27,15 @@ class RefundRequests
     {
         return $payment->isPaid() && ! $payment->charged_back_at && $payment->hasProviderId()
             && $payment->amount_cent > $payment->refunded_cent
-            && (($payment->provider === 'mollie' && str_starts_with($payment->provider_id, 'tr_'))
+            && (($this->isMollie($payment->provider) && str_starts_with($payment->provider_id, 'tr_'))
                 || ($payment->provider === 'stripe' && Str::startsWith($payment->provider_id, ['cs_', 'pi_', 'ch_', 'in_'])));
+    }
+
+    /** Also a host's own adapter for Mollie accounts that are not this site's, under its own handle. */
+    private function isMollie(?string $provider): bool
+    {
+        return $provider === 'mollie'
+            || ($this->gateways->has($provider) && $this->gateways->resolve($provider) instanceof MollieGateway);
     }
 
     public function pending(Payment $payment): bool

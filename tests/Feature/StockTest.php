@@ -35,6 +35,7 @@ use Mollie\Api\Http\Requests\CancelPaymentRequest;
 use Mollie\Api\Http\Requests\GetPaymentRequest;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
+use PHPUnit\Framework\Attributes\TestWith;
 
 class StockTest extends TestCase
 {
@@ -59,9 +60,9 @@ class StockTest extends TestCase
     }
 
     /** @param  array<string, string>  $buyer */
-    private function order(array $buyer = []): Payment
+    private function order(array $buyer = [], string $product = 'cd'): Payment
     {
-        return $this->checkout->start('cd', $buyer, shipping: $this->pickup)->payment;
+        return $this->checkout->start($product, $buyer, shipping: $this->pickup)->payment;
     }
 
     private function pay(Payment $payment): void
@@ -396,7 +397,7 @@ class StockTest extends TestCase
     private bool $stripeDown = false;
 
     /** @param  array<string, string>  $buyer */
-    private function stripeOrder(array $buyer = []): Payment
+    private function stripeOrder(array $buyer = [], string $product = 'cd'): Payment
     {
         $this->app->instance(HoldsStock::class, $this->stock);
         Http::preventStrayRequests();
@@ -417,7 +418,7 @@ class StockTest extends TestCase
         $this->app->instance(PaymentGateway::class, $stripe);
         $this->checkout = new Checkout($stripe, app(Catalogue::class));
 
-        return $this->order($buyer);
+        return $this->order($buyer, $product);
     }
 
     /** @return array<string, array{string, string}> */
@@ -441,6 +442,57 @@ class StockTest extends TestCase
         $this->assertNull($this->checkout->start('cd', $buyer, shipping: $this->pickup, replaces: [$earlier]));
         $this->assertSame(CheckoutGuard::message($reason), $this->checkout->refusal());
         $this->assertSame(1, Payment::count());
+    }
+
+    #[Test]
+    #[TestWith(['cd'])]
+    #[TestWith(['audio'])]
+    public function a_settling_order_stays_one_payment_however_it_is_repeated(string $product): void
+    {
+        $buyer = ['email' => 'buyer@example.org', 'name' => 'Ada'];
+        $this->stripeOrder($buyer, $product);
+        $this->session = ['status' => 'complete', 'payment_status' => 'unpaid'];
+
+        // The rows as a shop reads them, fresh for every attempt.
+        $repeat = function (array $buyer, ?string $from = null) use ($product): void {
+            $this->travel(Checkout::REUSE_MINUTES + 1)->minutes();
+            $this->assertNull($this->checkout->start($product, $buyer, shipping: $this->pickup, cancelUrl: $from, replaces: Payment::all()));
+            $this->assertSame(CheckoutGuard::message('still_open'), $this->checkout->refusal());
+            $this->assertSame(1, Payment::count());
+        };
+
+        $repeat($buyer);
+        $repeat($buyer);
+        $repeat($buyer, '/kasse?von=mail');
+        $repeat(['name' => 'Ada Lovelace'] + $buyer);
+
+        // The reservation ends after days, a direct debit can take longer.
+        Stock::release(Payment::sole());
+        $repeat($buyer);
+    }
+
+    #[Test]
+    public function an_order_the_provider_keeps_open_leads_back_to_its_checkout_every_time(): void
+    {
+        $buyer = ['email' => 'buyer@example.org'];
+        $first = $this->order($buyer, 'audio');
+        $repeat = function (array $buyer, string $from): ?Payment {
+            $this->travel(Checkout::REUSE_MINUTES + 1)->minutes();
+
+            return $this->checkout->start('audio', $buyer, shipping: $this->pickup, cancelUrl: $from, replaces: Payment::all())?->payment;
+        };
+
+        foreach (['/kasse', '/kasse', '/kasse?von=mail'] as $from) {
+            $this->assertSame($first->id, $repeat($buyer, $from)?->id);
+        }
+
+        // Nobody can close it, but it can lapse by itself.
+        $this->gateway->markStatus($first->provider_id, Payment::STATUS_EXPIRED);
+        $second = $repeat($buyer, '/kasse');
+        $this->assertNotSame($first->id, $second?->id);
+
+        // A corrected name is frozen on the row, so it is a new purchase.
+        $this->assertNotSame($second->id, $repeat(['name' => 'Ada'] + $buyer, '/kasse')?->id);
     }
 
     #[Test]

@@ -5,7 +5,7 @@
 ### Added
 
 - `Checkout::close($payment)` ends an open checkout its buyer came back from and frees the stock it reserved. The provider is asked first: a checkout that was paid meanwhile is fulfilled instead. Stripe closes any open checkout, Mollie only some payment methods. A gateway of your own can implement `ClosesCheckout`.
-- `Checkout::start(..., replaces: $payments)` takes what the same cart started earlier and has not paid. These checkouts are closed before a new payment starts. If one was paid meanwhile, the start is refused, so nobody pays twice. If the provider keeps one open, the same order leads back to it.
+- `Checkout::start(..., replaces: $payments)` takes what the same cart started earlier and has not paid. These checkouts are closed before a new payment starts. If one was paid meanwhile, the start is refused, so nobody pays twice. If the provider keeps one open, the same order leads back to it, however often it is sent. While a direct debit is still settling at Stripe, the same goods cannot be ordered again; the buyer is told that the first payment is still open. A checkout closed this way fires `PaymentFailed`, like one that expires.
 
 ### Fixed
 
@@ -21,7 +21,7 @@
 
 ### Upgrading
 
-- No migration, no new config key. `renewal_pending` and `agreement_pending` are reserved metadata keys.
+- No migration, no new config key. `renewal_pending`, `agreement_pending` and `order_fingerprint` are reserved metadata keys.
 - With statamic-entitlements, update to 1.8.4 or later first. Access is now granted inside a transaction, and older versions send `EntitlementGranted` before it is committed. A job queued by a listener could then miss the grant.
 - Schedule `payments:agreement-catch-up`. Nothing does it for you: without it an open renewal stays open, paid and without the access. See "Catching up what stayed open" in the README, also for the last instalment of a plan.
 

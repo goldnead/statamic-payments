@@ -192,12 +192,23 @@ class Checkout
 
         $currency = $primary['currency'];
 
+        $keyFor = function (?string $cancelUrl) use ($lines, $buyer, $total, $discount, $returnUrl, $details, $shipping, $basket): ?string {
+            $key = $this->checkoutKey($lines, $buyer, $total, $discount, $returnUrl, $details, $cancelUrl);
+
+            // Different methods can have the same price.
+            return $key === null || $shipping === null ? $key : hash('sha256', $key.$basket.json_encode($shipping, JSON_THROW_ON_ERROR));
+        };
+
+        // What was ordered, whatever page the button was on. It stays on the
+        // row, while `checkout_key` is let go once the checkout is minutes old.
+        $orderKey = $keyFor(null);
+
         // Created before the provider is called, with the id filled in after.
         // The other order — provider first, row second — loses the payment
         // entirely if the process dies in between, and the buyer has by then
         // been charged.
-        $build = fn (?string $checkoutKey): Payment => DB::transaction(function () use ($checkoutKey, $lines, $primary, $total, $off, $discount, $currency, $buyer, $details, $shipping, $basket, $original): Payment {
-            $payment = Payment::create($details->onto([
+        $build = fn (?string $checkoutKey): Payment => DB::transaction(function () use ($checkoutKey, $orderKey, $lines, $primary, $total, $off, $discount, $currency, $buyer, $details, $shipping, $basket, $original): Payment {
+            $columns = $details->onto([
                 'checkout_key' => $checkoutKey,
                 'provider' => $this->gateway->provider(),
                 'provider_id' => Payment::PLACEHOLDER_PROVIDER_PREFIX.Str::uuid(),
@@ -224,7 +235,13 @@ class Checkout
                 // Was der Aufrufer mitgibt, kommt hier dazu und überschreibt
                 // nichts von dem, was darüber steht. Das Land des Käufers hat
                 // also weiter genau eine Quelle: das Formular, über `$buyer`.
-            ]));
+            ]);
+
+            if ($orderKey !== null) {
+                $columns['meta'] = ['order_fingerprint' => $orderKey] + (array) ($columns['meta'] ?? []);
+            }
+
+            $payment = Payment::create($columns);
 
             // Der Rabatt, aufgeteilt. Ein Betrag auf der Zahlung reicht nicht:
             // liegen die Zeilen auf verschiedenen Steuersaetzen, ist aus einer
@@ -290,11 +307,7 @@ class Checkout
         // in der Datenbank: von zwei gleichzeitigen Anfragen legt genau eine die
         // Zeile an, die andere findet sie. Ein eindeutiger Index statt einer
         // Sperre, weil `lockForUpdate()` unter SQLite nichts tut.
-        $checkoutKey = $this->checkoutKey($lines, $buyer, $total, $discount, $returnUrl, $details, $cancelUrl);
-        if ($checkoutKey !== null && $shipping !== null) {
-            // Different methods can have the same price.
-            $checkoutKey = hash('sha256', $checkoutKey.$basket.json_encode($shipping, JSON_THROW_ON_ERROR));
-        }
+        $checkoutKey = $keyFor($cancelUrl);
         $payment = $checkoutKey !== null ? $this->reusableCheckout($checkoutKey, Stock::required($lines)) : null;
         $reused = $payment !== null;
 
@@ -302,17 +315,16 @@ class Checkout
         // one starts. Behind the door, so a refused attempt ends nothing.
         $kept = false;
         foreach ($reused ? [] : $replaces as $earlier) {
-            // Read first: closing reloads the row, and an old one has let go of its key.
-            $same = $checkoutKey !== null && $earlier->checkout_key === $checkoutKey
-                && (! Stock::required($lines) || $earlier->stock_status === 'held');
-
             if ($this->close($earlier)) {
                 continue;
             }
 
             // Stripe closes whatever can still be paid. What it keeps open was
-            // submitted and is settling, a direct debit for example.
-            $settling = $same && $earlier->status === Payment::STATUS_OPEN && $earlier->provider === 'stripe';
+            // submitted and is settling, a direct debit for example. That takes
+            // days, so only the goods count here: a new spelling of the name or
+            // a reservation that ran out does not make it another order.
+            $settling = $earlier->status === Payment::STATUS_OPEN && $earlier->provider === 'stripe'
+                && self::sameGoods($earlier, $lines);
 
             if ($settling || $earlier->isPaid()) {
                 $this->refusal = CheckoutGuard::message($settling ? 'still_open' : 'already_paid');
@@ -324,7 +336,8 @@ class Checkout
 
             // Still payable, or the provider's answer got lost: the same order
             // goes back there instead of becoming a second payment.
-            if ($same) {
+            if ($orderKey !== null && ($earlier->meta['order_fingerprint'] ?? null) === $orderKey
+                && (! Stock::required($lines) || $earlier->stock_status === 'held')) {
                 $payment = $earlier;
                 $reused = true;
             }
@@ -587,6 +600,20 @@ class Checkout
         ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: $email);
     }
 
+    /**
+     * Whether an earlier payment was for the same goods, in the same number.
+     *
+     * @param  list<array<string, mixed>>  $lines
+     */
+    private static function sameGoods(Payment $earlier, array $lines): bool
+    {
+        $goods = fn ($rows, string $handle): array => collect($rows)
+            ->groupBy($handle)->map(fn ($same): int => (int) $same->sum('quantity'))->sortKeys()->all();
+
+        return $goods($earlier->items->reject(fn (PaymentItem $item): bool => $item->isShipping()), 'product')
+            === $goods($lines, 'handle');
+    }
+
     private function reusableCheckout(string $checkoutKey, bool $requiresHold): ?Payment
     {
         $existing = $this->liveCheckout($checkoutKey);
@@ -717,9 +744,11 @@ class Checkout
 
             if ($gateway instanceof ClosesCheckout) {
                 $gateway->closeCheckout((string) $payment->provider_id);
-                app()->makeWith(Fulfilment::class, ['gateway' => $gateway])->handle((string) $payment->provider_id);
-                $payment->refresh();
             }
+
+            // Asked either way: what nobody can close may have lapsed by itself.
+            app()->makeWith(Fulfilment::class, ['gateway' => $gateway])->handle((string) $payment->provider_id);
+            $payment->refresh();
         }
 
         return in_array($payment->status, [Payment::STATUS_FAILED, Payment::STATUS_EXPIRED, Payment::STATUS_CANCELED], true);

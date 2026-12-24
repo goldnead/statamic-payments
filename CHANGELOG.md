@@ -13,6 +13,8 @@ Security release for sites on 1.33 to 1.37. It contains only the fix that 1.32.1
 
 - No migration, no new config key.
 - A template that builds the form itself must post to `{{ action }}` of `{{ payments:offer }}`. Posting `payment` and `product` to the bare route is refused.
+- A buyer who is at the provider while you update is not shown the one-click offer afterwards. The order itself is not affected.
+- If your code starts a checkout without `replaces`, a buyer who logs in between two clicks gets a second open checkout, because the login changes the session. Pass the cart's unpaid payments as `replaces` to lead them back to the first one.
 
 ## 1.37.0 — 2026-12-23
 

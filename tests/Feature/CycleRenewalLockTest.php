@@ -17,6 +17,7 @@ use Goldnead\StatamicPayments\Support\SubscriptionSwitches;
 use Goldnead\StatamicPayments\Tests\TestCase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Exceptions;
 use PDOException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
@@ -120,10 +121,10 @@ class CycleRenewalLockTest extends TestCase
         [$this->lockOn, $this->locks] = [$on, $times];
     }
 
-    /** `EntitlementRenewed` throws like a deadlock, the first `$times` times. */
+    /** Writing the new end date fails like a deadlock, the first `$times` times. */
     private function deadlockWhileRenewing(int $times): void
     {
-        Event::listen(EntitlementRenewed::class, function () use (&$times) {
+        Event::listen('eloquent.updated: '.Entitlement::class, function () use (&$times) {
             if ($times-- > 0) {
                 throw new RuntimeException('Deadlock found when trying to get lock');
             }
@@ -166,6 +167,41 @@ class CycleRenewalLockTest extends TestCase
         $this->catchUp();
 
         $this->assertRenewedOnce($payment, '2027-02-22');
+    }
+
+    /** Announced once it is committed, and never for a transaction that was undone. */
+    #[Test]
+    #[DataProvider('often')]
+    public function b1b_a_renewal_that_was_rolled_back_is_not_announced(int $times): void
+    {
+        $outside = DB::transactionLevel();
+        $announced = [];
+        Event::listen(EntitlementRenewed::class, function (EntitlementRenewed $event) use (&$announced) {
+            $announced[] = [DB::transactionLevel(), $event->entitlement->expires_at->format('Y-m-d'), $event->previousExpiresAt->format('Y-m-d')];
+        });
+        // The last statement of the transaction, after the new date was written.
+        $this->lock('~^select exists\(select \* from "payments" where "payments"."id" = ~', $times);
+
+        $payment = $this->cycle('2027-02-22 12:00:00');
+        $this->assertSame(0, $this->locks, 'the lock was never hit');
+        $this->assertCount($times === 1 ? 1 : 0, $announced);
+        $this->catchUp();
+
+        $this->assertRenewedOnce($payment, '2027-02-22');
+        $this->assertSame([[$outside, '2027-02-22', '2027-01-22']], $announced);
+    }
+
+    /** The access is already saved then. A broken listener is reported and undoes nothing. */
+    #[Test]
+    public function b1c_a_listener_that_fails_does_not_cost_the_renewal(): void
+    {
+        Exceptions::fake();
+        Event::listen(EntitlementRenewed::class, fn () => throw new RuntimeException('listener broke'));
+
+        $payment = $this->cycle('2027-02-22 12:00:00');
+
+        $this->assertRenewedOnce($payment, '2027-02-22');
+        Exceptions::assertReported(fn (RuntimeException $e) => $e->getMessage() === 'listener broke');
     }
 
     #[Test]

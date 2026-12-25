@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `EntitlementRenewed` is sent once the renewal is committed. Before, it went out while the transaction was still open: a queued listener could read the old end date, and a renewal that was rolled back and tried again was announced each time. A listener that fails is reported and no longer undoes the renewal.
+
 ## 1.37.1 — 2026-12-24
 
 Security release for sites on 1.33 to 1.37. It contains only the fix that 1.32.1 brought to 1.32.

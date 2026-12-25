@@ -1198,10 +1198,18 @@ class EntitlementsBridge
         $event = '\\Goldnead\\Entitlements\\Events\\EntitlementRenewed';
 
         if (class_exists($event) && method_exists($grant, 'fresh')) {
-            event(new $event(
-                $grant->fresh() ?? $grant,
-                $bisher === null ? null : CarbonImmutable::parse($bisher),
-            ));
+            $bisher = $bisher === null ? null : CarbonImmutable::parse($bisher);
+
+            // Erst nach dem Commit: davor läse ein Job das alte Datum, und ein
+            // Rollback ließe eine Verlängerung gemeldet, die es nicht gibt. Der
+            // Zugang steht dann schon, ein kaputter Zuhörer nimmt ihn nicht zurück.
+            DB::afterCommit(function () use ($event, $grant, $bisher): void {
+                try {
+                    event(new $event($grant->fresh() ?? $grant, $bisher));
+                } catch (Throwable $e) {
+                    report($e);
+                }
+            });
         }
 
         return $grant;

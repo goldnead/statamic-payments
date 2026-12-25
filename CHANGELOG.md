@@ -5,6 +5,7 @@
 ### Fixed
 
 - `EntitlementRenewed` is sent once the renewal is committed. Before, it went out while the transaction was still open: a queued listener could read the old end date, and a renewal that was rolled back and tried again was announced each time. A listener that fails is reported and no longer undoes the renewal.
+- Insights: a metric that joins the items of a payment, such as the shipping revenue of statamic-storefront, failed with an ambiguous column `meta` since 1.37.0.
 
 ## 1.37.1 — 2026-12-24
 

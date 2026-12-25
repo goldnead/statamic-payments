@@ -671,6 +671,27 @@ class InsightsMetricsTest extends TestCase
         $this->assertSame($before, $rows(), 'nor in the split by product, which has a query of its own');
     }
 
+    /** `statamic-storefront` measures shipping this way. Both tables have a `meta`. */
+    #[Test]
+    public function a_metric_can_join_the_items_of_a_payment(): void
+    {
+        $this->fixture();
+        $joined = new class extends RevenueGross
+        {
+            /** @return list<int> */
+            public function counts(MetricQuery $query): array
+            {
+                return array_map(
+                    fn ($rows) => $rows->join('payment_items', 'payment_items.payment_id', '=', 'payments.id')->distinct()->count('payments.id'),
+                    [$this->paidInPeriod($query), $this->refundedInPeriod($query)],
+                );
+            }
+        };
+
+        // Two of the three sales have items, and the refunded one is among them.
+        $this->assertSame([2, 1], $joined->counts($this->metricQuery()));
+    }
+
     // -- Over time ----------------------------------------------------------
 
     /**

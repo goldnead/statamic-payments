@@ -2,6 +2,7 @@
 
 namespace Goldnead\StatamicPayments\Tests\Feature;
 
+use Goldnead\StatamicPayments\Events\PaymentChargedBack;
 use Goldnead\StatamicPayments\Events\PaymentPaid;
 use Goldnead\StatamicPayments\Events\PaymentRefunded;
 use Goldnead\StatamicPayments\Gateways\MollieGateway;
@@ -9,6 +10,7 @@ use Goldnead\StatamicPayments\Models\Payment;
 use Goldnead\StatamicPayments\Support\Checkout;
 use Goldnead\StatamicPayments\Support\Fulfilment;
 use Goldnead\StatamicPayments\Tests\TestCase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Mollie\Api\Fake\MockMollieClient;
 use Mollie\Api\Fake\MockResponse;
@@ -152,6 +154,73 @@ class MollieRefundTest extends TestCase
         (new MollieGateway($client))->refund('tr_erstattet', 300, 'EUR', 'kennzeichen-1');
 
         $client->assertSent(fn ($pending) => $pending->headers()->get('Idempotency-Key') === 'kennzeichen-1');
+    }
+
+    #[Test]
+    public function a_dashboard_refund_under_way_is_noted_until_it_settles(): void
+    {
+        $payment = $this->fulfilled();
+
+        $this->gateway->markRefunded($payment->provider_id, [], [['id' => 're_dash', 'amount' => 300]]);
+        app(Fulfilment::class)->handle($payment->provider_id);
+        app(Fulfilment::class)->handle($payment->provider_id);
+
+        $this->assertDatabaseHas('payment_refund_requests', ['payment_id' => $payment->id, 'reference' => 're_dash', 'amount_cent' => 300]);
+        $this->assertSame(0, (int) $payment->fresh()->refunded_cent);
+
+        $this->gateway->markRefunded($payment->provider_id, [['id' => 're_dash', 'amount' => 300]]);
+        app(Fulfilment::class)->handle($payment->provider_id);
+
+        $this->assertDatabaseCount('payment_refund_requests', 0);
+        $this->assertSame(300, (int) $payment->fresh()->refunded_cent);
+    }
+
+    #[Test]
+    public function a_dashboard_refund_arriving_with_a_chargeback_is_booked(): void
+    {
+        $payment = $this->fulfilled();
+
+        $this->gateway->markChargedBack($payment->provider_id, 100, $payment->provider_id);
+        $this->gateway->markRefunded($payment->provider_id, [['id' => 're_mit', 'amount' => 300]]);
+        app(Fulfilment::class)->handle($payment->provider_id);
+
+        $this->assertNotNull($payment->fresh()->charged_back_at);
+        $this->assertSame(300, (int) $payment->fresh()->refunded_cent);
+    }
+
+    #[Test]
+    public function a_growing_chargeback_updates_its_amount_and_is_announced_once(): void
+    {
+        $payment = $this->fulfilled();
+        Event::fake([PaymentChargedBack::class]);
+
+        foreach ([100, 250, 100] as $amount) {
+            $this->gateway->markChargedBack($payment->provider_id, $amount, $payment->provider_id);
+            app(Fulfilment::class)->handle($payment->provider_id);
+        }
+
+        $this->assertSame(250, (int) DB::table('payment_chargebacks')->where('payment_id', $payment->id)->value('amount_cent'));
+        Event::assertDispatchedTimes(PaymentChargedBack::class, 1);
+    }
+
+    #[Test]
+    public function the_gateway_names_foreign_refunds_under_way(): void
+    {
+        $gateway = $this->mollie(fn () => [
+            GetPaymentRequest::class => MockResponse::ok(self::payment([
+                'amountRefunded' => ['value' => '3.00', 'currency' => 'EUR'],
+            ])),
+            GetPaginatedPaymentRefundsRequest::class => MockResponse::ok([
+                'count' => 2,
+                '_embedded' => ['refunds' => [
+                    self::refund('re_dash', '2.00', 'processing'),
+                    ['metadata' => ['payments_refund' => 'eigener']] + self::refund('re_eigen', '1.00', 'processing'),
+                ]],
+                '_links' => ['self' => ['href' => 'x', 'type' => 'application/hal+json'], 'previous' => null, 'next' => null],
+            ]),
+        ]);
+
+        $this->assertSame([['id' => 're_dash', 'amount' => 200, 'pending' => true]], $gateway->fetch('tr_erstattet')->pendingRefunds);
     }
 
     #[Test]

@@ -115,6 +115,33 @@ class Refunds
         }
     }
 
+    /**
+     * A refund the provider is still working on and nobody here asked for. Kept
+     * as an outstanding request, so it is visible and blocks a second one;
+     * settling or failing clears it like any other.
+     *
+     * @param  array{id:string,amount:int}  $refund
+     */
+    public function noteUnderWay(Payment $payment, array $refund): void
+    {
+        DB::transaction(function () use ($payment, $refund) {
+            Payment::query()->lockForUpdate()->findOrFail($payment->id);
+
+            if (DB::table('payment_refunds')->where('payment_id', $payment->id)->where('reference', $refund['id'])->exists()) {
+                return;
+            }
+
+            DB::table('payment_refund_requests')->insertOrIgnore([
+                'payment_id' => $payment->id,
+                'token' => (string) Str::uuid(),
+                'reference' => $refund['id'],
+                'amount_cent' => $refund['amount'],
+                'lines' => '[]',
+                'created_at' => now(),
+            ]);
+        });
+    }
+
     /** @param array{id:string,amount:int,token?:string} $refund */
     public function fromProvider(Payment $payment, array $refund): bool
     {
@@ -172,7 +199,8 @@ class Refunds
                     ->where('reference', $reference)->lockForUpdate()->first();
                 if ($request) {
                     $reserved = true;
-                    $lines = json_decode($request->lines, true, flags: JSON_THROW_ON_ERROR);
+                    // A refund noted from the dashboard names no lines.
+                    $lines = json_decode($request->lines, true, flags: JSON_THROW_ON_ERROR) ?: $lines;
                     DB::table('payment_refund_requests')->where('token', $request->token)->delete();
                 }
                 if (! $this->claim($payment, $amountCent, $reference)) {

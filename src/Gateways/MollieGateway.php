@@ -476,6 +476,7 @@ class MollieGateway implements ClosesCheckout, ListsSubscriptions, MandateGatewa
             chargebackReference: ($chargedBack ?? 0) > 0 ? (string) $payment->id : null,
             refunds: array_values(array_filter($history, fn ($row) => ! isset($row['failed']) && ! isset($row['pending']))),
             failedRefunds: array_values(array_filter($history, fn ($row) => isset($row['failed']))),
+            pendingRefunds: array_values(array_filter($history, fn ($row) => isset($row['pending']) && ! isset($row['token']))),
         );
     }
 

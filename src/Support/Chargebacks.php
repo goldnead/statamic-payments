@@ -73,6 +73,13 @@ class Chargebacks
         // Zahlung von der Erfuellung abhaelt.
         $gesetzt = DB::transaction(function () use ($payment, $reference, $amountCent, $reason): Carbon|false|null {
             if (! $this->claim($payment, $reference, $amountCent, $reason)) {
+                // Mollie fuehrt je Zahlung eine Kennung und eine Summe: waechst
+                // sie, waechst die Zeile mit, nie andersherum.
+                DB::table('payment_chargebacks')->where('payment_id', $payment->getKey())
+                    ->where('reference', mb_substr($reference, 0, 191))
+                    ->where('amount_cent', '<', $amountCent)
+                    ->update(['amount_cent' => $amountCent]);
+
                 // Schon beansprucht. Das heisst normalerweise „schon erledigt",
                 // aber nicht immer: ein abgebrochener frueherer Versuch aus der
                 // Zeit vor dieser Transaktion kann eine Anspruchszeile ohne

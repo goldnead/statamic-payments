@@ -131,6 +131,10 @@ class Fulfilment
             app(Refunds::class)->releaseFailed($payment, $failure);
         }
 
+        foreach ($remote->pendingRefunds ?? [] as $pending) {
+            app(Refunds::class)->noteUnderWay($payment, $pending);
+        }
+
         $this->noteChargeback($payment, $remote);
 
         // Und danach nicht mehr erfuellen.
@@ -148,6 +152,11 @@ class Fulfilment
                 'provider' => $payment->provider,
                 'provider_id' => $payment->provider_id,
             ]);
+
+            // Not fulfilled, but a refund that came with it is still money back.
+            if ($remote) {
+                $this->noteRefunds($payment, $remote);
+            }
 
             return $payment->fresh() ?? $payment;
         }

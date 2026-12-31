@@ -15,6 +15,7 @@ use Goldnead\StatamicPayments\Integrations\EntitlementsBridge;
 use Goldnead\StatamicPayments\Listeners\FollowSubscriptionWithEntitlement;
 use Goldnead\StatamicPayments\Models\Payment;
 use Goldnead\StatamicPayments\Models\Subscription;
+use Goldnead\StatamicPayments\Support\Subscriptions;
 use Goldnead\StatamicPayments\Tests\TestCase;
 use Illuminate\Support\Carbon;
 use PHPUnit\Framework\Attributes\Test;
@@ -372,6 +373,50 @@ class SubscriptionRenewsRealEntitlementTest extends TestCase
         );
 
         $this->assertSame('2026-09-15', Entitlement::first()->expires_at?->format('Y-m-d'));
+    }
+
+    /**
+     * Die Lastschrift läuft, der Käufer kündigt, danach meldet der Anbieter
+     * das Geld als eingegangen: der bezahlte Zeitraum gehört ihm, gekündigt
+     * bleibt gekündigt.
+     */
+    #[Test]
+    public function a_debit_that_settles_after_the_cancellation_still_pays_its_period(): void
+    {
+        Entitlements::grant(new SubjectReference('email', 'wer@example.com'), 'mitgliedschaft', 'statamic-payments', 'sub_1',
+            expiresAt: Carbon::parse('2026-10-01 00:00'));
+
+        $abo = $this->abo(['status' => Subscription::STATUS_CANCELLED, 'next_payment_at' => null,
+            'ended_at' => Carbon::parse('2026-09-28 12:00')]);
+        $zahlung = $this->zahlung();
+        $zahlung->forceFill(['paid_at' => Carbon::parse('2026-10-03 08:00')])->save();
+
+        app(Subscriptions::class)->recordCycle($zahlung->fresh(), 'sub_1');
+
+        $this->assertSame('2026-11-03', Entitlement::first()->expires_at?->format('Y-m-d'));
+        $this->assertSame(Subscription::STATUS_CANCELLED, $abo->fresh()->status);
+        $this->assertSame(2, $abo->fresh()->times_charged);
+        $this->assertNull($abo->fresh()->next_payment_at);
+        $this->assertNull(data_get($zahlung->fresh()->meta, 'renewal_pending'));
+    }
+
+    /** Ist die Verlängerung liegen geblieben, holt der Nachlauf sie auch ohne Termin beim Anbieter nach. */
+    #[Test]
+    public function an_open_renewal_of_a_cancelled_agreement_is_caught_up(): void
+    {
+        Entitlements::grant(new SubjectReference('email', 'wer@example.com'), 'mitgliedschaft', 'statamic-payments', 'sub_1',
+            expiresAt: Carbon::parse('2026-10-01 00:00'));
+
+        $abo = $this->abo(['status' => Subscription::STATUS_CANCELLED, 'next_payment_at' => null]);
+        $zahlung = $this->zahlung();
+        $zahlung->forceFill([
+            'subscription_id' => $abo->getKey(),
+            'paid_at' => Carbon::parse('2026-10-03 08:00'),
+            'meta' => ['renewal_pending' => ['since' => '2026-10-03T08:00:00+00:00']],
+        ])->save();
+
+        $this->assertTrue(app(EntitlementsBridge::class)->catchUpRenewal($zahlung->fresh()));
+        $this->assertSame('2026-11-03', Entitlement::first()->expires_at?->format('Y-m-d'));
     }
 
     /**

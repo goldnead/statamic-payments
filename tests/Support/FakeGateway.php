@@ -443,7 +443,7 @@ class FakeGateway implements ListsSubscriptions, SubscriptionGateway
      *
      * @param  list<array{id: string, amount: int}>  $refunds
      */
-    public function markRefunded(string $providerId, array $refunds): void
+    public function markRefunded(string $providerId, array $refunds, array $pending = []): void
     {
         $bisher = $this->remote[$providerId] ?? null;
 
@@ -453,7 +453,10 @@ class FakeGateway implements ListsSubscriptions, SubscriptionGateway
             metadata: $bisher?->metadata ?? ($this->metadata[$providerId] ?? []),
             email: $bisher?->email,
             subscriptionId: $bisher?->subscriptionId,
+            chargedBackCent: $bisher?->chargedBackCent,
+            chargebackReference: $bisher?->chargebackReference,
             refunds: $refunds,
+            pendingRefunds: $pending,
         );
     }
 

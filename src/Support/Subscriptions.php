@@ -1039,6 +1039,25 @@ class Subscriptions
         // A straggler for an agreement that is already over must not count.
         // Without this a late cycle on a finished plan fires `SubscriptionEnded`
         // a second time and overwrites the date it ended.
+        //
+        // Cancelled is not finished: a debit that was already on its way settles
+        // days later, and that money paid a period. Counted and the access moved
+        // to its end; the agreement stays cancelled and nothing is announced.
+        if ($subscription->status === Subscription::STATUS_CANCELLED) {
+            if ($this->countCycle($payment, $subscription, fn () => $subscription->increment('times_charged'))) {
+                // A warning: an agreement that keeps charging at the provider
+                // after its cancellation must not go unnoticed.
+                Log::warning('statamic-payments: a charge settled after the cancellation; its period stays paid.', [
+                    'subscription_id' => $subscription->getKey(),
+                    'payment_id' => $payment->getKey(),
+                ]);
+
+                app(EntitlementsBridge::class)->renewCancelled($subscription->fresh() ?? $subscription, $payment);
+            }
+
+            return $subscription->fresh() ?? $subscription;
+        }
+
         if (! $subscription->isLive() && ! $subscription->isClaimed()) {
             Payment::query()->whereKey($payment->getKey())->whereNull('subscription_id')
                 ->update(['subscription_id' => $subscription->getKey(), 'updated_at' => now()]);

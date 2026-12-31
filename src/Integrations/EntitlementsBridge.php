@@ -165,6 +165,28 @@ class EntitlementsBridge
         }
     }
 
+    /**
+     * A cycle that settled after the agreement was cancelled. The provider names
+     * no next date any more, so the period runs one interval from the money.
+     */
+    public function renewCancelled(Subscription $subscription, Payment $payment): void
+    {
+        if ($this->tracksRenewals()) {
+            $this->renewUntil($subscription, $payment, $this->periodPaidBy($subscription, $payment));
+        }
+    }
+
+    private function periodPaidBy(Subscription $subscription, Payment $payment): ?Carbon
+    {
+        $interval = trim((string) $subscription->interval);
+
+        // Not after a switch: the interval on the row is the other product's.
+        return $subscription->status === Subscription::STATUS_CANCELLED && $payment->product === $subscription->product
+            && $payment->paid_at !== null && $interval !== ''
+            ? Subscription::addInterval(Carbon::parse($payment->paid_at), $interval)
+            : null;
+    }
+
     /** Whether a paid cycle has an access to renew at all. */
     public function tracksRenewals(): bool
     {
@@ -221,7 +243,8 @@ class EntitlementsBridge
         // since. Without one the provider is asked again, and never a guess.
         $bis = $this->newEnd($payment, is_string($marker['until'] ?? null) ? Carbon::parse($marker['until']) : null)
             ?? $this->newEnd($payment, $this->endOfPause($subscription))
-            ?? $this->endFromProvider($subscription, $payment);
+            ?? $this->endFromProvider($subscription, $payment)
+            ?? $this->periodPaidBy($subscription, $payment);
 
         // Asking takes time. What happened to the agreement meanwhile counts.
         $subscription = $subscription->fresh() ?? $subscription;

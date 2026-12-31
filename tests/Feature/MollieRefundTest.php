@@ -211,16 +211,19 @@ class MollieRefundTest extends TestCase
                 'amountRefunded' => ['value' => '3.00', 'currency' => 'EUR'],
             ])),
             GetPaginatedPaymentRefundsRequest::class => MockResponse::ok([
-                'count' => 2,
+                'count' => 3,
                 '_embedded' => ['refunds' => [
                     self::refund('re_dash', '2.00', 'processing'),
+                    // Still cancellable, and Mollie calls no webhook for that:
+                    // noted, it could block this payment for good.
+                    self::refund('re_wartet', '1.00', 'queued'),
                     ['metadata' => ['payments_refund' => 'eigener']] + self::refund('re_eigen', '1.00', 'processing'),
                 ]],
                 '_links' => ['self' => ['href' => 'x', 'type' => 'application/hal+json'], 'previous' => null, 'next' => null],
             ]),
         ]);
 
-        $this->assertSame([['id' => 're_dash', 'amount' => 200, 'pending' => true]], $gateway->fetch('tr_erstattet')->pendingRefunds);
+        $this->assertSame([['id' => 're_dash', 'amount' => 200, 'pending' => true, 'processing' => true]], $gateway->fetch('tr_erstattet')->pendingRefunds);
     }
 
     #[Test]

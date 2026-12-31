@@ -1045,7 +1045,9 @@ class Subscriptions
         // to its end; the agreement stays cancelled and nothing is announced.
         if ($subscription->status === Subscription::STATUS_CANCELLED) {
             if ($this->countCycle($payment, $subscription, fn () => $subscription->increment('times_charged'))) {
-                Log::info('statamic-payments: a charge settled after the cancellation; its period stays paid.', [
+                // A warning: an agreement that keeps charging at the provider
+                // after its cancellation must not go unnoticed.
+                Log::warning('statamic-payments: a charge settled after the cancellation; its period stays paid.', [
                     'subscription_id' => $subscription->getKey(),
                     'payment_id' => $payment->getKey(),
                 ]);

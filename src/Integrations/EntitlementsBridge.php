@@ -180,7 +180,9 @@ class EntitlementsBridge
     {
         $interval = trim((string) $subscription->interval);
 
-        return $subscription->status === Subscription::STATUS_CANCELLED && $payment->paid_at !== null && $interval !== ''
+        // Not after a switch: the interval on the row is the other product's.
+        return $subscription->status === Subscription::STATUS_CANCELLED && $payment->product === $subscription->product
+            && $payment->paid_at !== null && $interval !== ''
             ? Subscription::addInterval(Carbon::parse($payment->paid_at), $interval)
             : null;
     }

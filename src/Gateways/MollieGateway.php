@@ -476,7 +476,7 @@ class MollieGateway implements ClosesCheckout, ListsSubscriptions, MandateGatewa
             chargebackReference: ($chargedBack ?? 0) > 0 ? (string) $payment->id : null,
             refunds: array_values(array_filter($history, fn ($row) => ! isset($row['failed']) && ! isset($row['pending']))),
             failedRefunds: array_values(array_filter($history, fn ($row) => isset($row['failed']))),
-            pendingRefunds: array_values(array_filter($history, fn ($row) => isset($row['pending']) && ! isset($row['token']))),
+            pendingRefunds: array_values(array_filter($history, fn ($row) => isset($row['processing']) && ! isset($row['token']))),
         );
     }
 
@@ -512,6 +512,9 @@ class MollieGateway implements ClosesCheckout, ListsSubscriptions, MandateGatewa
                             continue;
                         }
                         $row[in_array($refund->status ?? null, ['failed', 'canceled'], true) ? 'failed' : 'pending'] = true;
+                        if (($refund->status ?? null) === 'processing') {
+                            $row['processing'] = true;
+                        }
                     }
                     $metadata = (array) ($refund->metadata ?? []);
                     if (is_string($token = $metadata['payments_refund'] ?? null)) {

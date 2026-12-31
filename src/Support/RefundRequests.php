@@ -80,8 +80,11 @@ class RefundRequests
             abort(502, __('statamic-payments::messages.refund_check'));
         }
 
+        // What the provider hears as "this very refund". A retry of an
+        // unanswered request keeps the key of the first try.
+        $key = $token;
         try {
-            DB::transaction(function () use ($payment, $quote, $token, $history) {
+            DB::transaction(function () use ($payment, $quote, $token, &$key, $history) {
                 $fresh = Payment::query()->lockForUpdate()->findOrFail($payment->id);
                 abort_unless($this->ownsPayment($fresh) && (int) $fresh->brand_id === $quote['brand_id']
                     && $this->enabled($fresh) && $fresh->provider_id === $quote['provider_id']
@@ -100,8 +103,16 @@ class RefundRequests
                 }
                 abort_unless($known->isEmpty(), 409);
 
-                DB::table('payment_refund_requests')->where('payment_id', $fresh->id)
-                    ->whereNull('reference')->where('created_at', '<', now()->subMinutes(15))->delete();
+                $stale = DB::table('payment_refund_requests')->where('payment_id', $fresh->id)
+                    ->whereNull('reference')->where('created_at', '<', now()->subMinutes(15));
+                $open = (clone $stale)->first();
+                if ($open && (int) $open->amount_cent === $quote['amount_cent'] && json_decode($open->lines, true) == $quote['lines']) {
+                    $key = $open->token;
+                    $stale->update(['created_at' => now()]);
+
+                    return;
+                }
+                $stale->delete();
                 DB::table('payment_refund_requests')->insert([
                     'payment_id' => $payment->id,
                     'token' => $token,
@@ -118,17 +129,17 @@ class RefundRequests
         // A timeout may mean the provider already accepted the transfer.
         // Leave the reservation in place until the outcome is known.
         try {
-            $result = $gateway->refund($quote['target'], $quote['amount_cent'], $payment->currency, $token);
+            $result = $gateway->refund($quote['target'], $quote['amount_cent'], $payment->currency, $key);
         } catch (Throwable $e) {
             if (($e instanceof RefundRejected || $e instanceof ApiException)
                 && $e->getCode() >= 400 && $e->getCode() < 500 && ! in_array($e->getCode(), [408, 409], true)) {
-                DB::table('payment_refund_requests')->where('token', $token)->whereNull('reference')->delete();
+                DB::table('payment_refund_requests')->where('token', $key)->whereNull('reference')->delete();
             }
             report($e);
             abort(502, __('statamic-payments::messages.refund_check'));
         }
 
-        DB::table('payment_refund_requests')->where('token', $token)->update(['reference' => $result['reference']]);
+        DB::table('payment_refund_requests')->where('token', $key)->update(['reference' => $result['reference']]);
         if ($result['completed']) {
             app(Refunds::class)->record($payment, $quote['amount_cent'], $result['reference']);
         }

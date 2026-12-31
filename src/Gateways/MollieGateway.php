@@ -678,10 +678,16 @@ class MollieGateway implements ClosesCheckout, ListsSubscriptions, MandateGatewa
 
     public function refund(string $target, int $amountCent, string $currency, string $token): array
     {
-        $refund = $this->client->paymentRefunds->createForId($target, [
-            'amount' => ['currency' => $currency, 'value' => Money::format($amountCent, $currency)],
-            'metadata' => ['payments_refund' => $token],
-        ]);
+        $this->client->setIdempotencyKey($token);
+
+        try {
+            $refund = $this->client->paymentRefunds->createForId($target, [
+                'amount' => ['currency' => $currency, 'value' => Money::format($amountCent, $currency)],
+                'metadata' => ['payments_refund' => $token],
+            ]);
+        } finally {
+            $this->client->resetIdempotencyKey();
+        }
         if (empty($refund->id) || ! in_array($refund->status, ['queued', 'pending', 'processing', 'refunded'], true)) {
             throw new ProviderUnavailable('Mollie did not confirm the refund request.');
         }

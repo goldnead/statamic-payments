@@ -206,6 +206,33 @@ class CpScreenTest extends TestCase
     }
 
     #[Test]
+    public function a_retry_after_an_unanswered_refund_carries_the_same_key(): void
+    {
+        config(['statamic-payments.stripe.key' => 'test']);
+        Http::fake(['*/v1/refunds?*' => Http::response(['data' => []]),
+            '*/v1/refunds' => Http::sequence()
+                ->push(['error' => ['message' => 'down']], 500)
+                ->push(['id' => 're_retry', 'status' => 'pending'])]);
+        $payment = $this->brandedPayment(['provider' => 'stripe', 'provider_id' => 'pi_retry']);
+        $item = $payment->items()->create(['product' => 'cd', 'name' => 'CD', 'amount_cent' => 300]);
+        $url = "/cp/utilities/payments/$payment->id/refund";
+        $data = ['lines' => [['payment_item_id' => $item->id, 'quantity' => 1]]];
+        $this->actingAs($this->user());
+
+        $first = $this->previewRefund($payment, $data)['token'];
+        $this->postJson($url, ['token' => $first, 'confirmed' => true])->assertStatus(502);
+        $this->travel(16)->minutes();
+        $second = $this->previewRefund($payment, $data)['token'];
+        $this->confirmRefund($url, ['token' => $second, 'confirmed' => true]);
+
+        $keys = Http::recorded(fn ($request) => $request->method() === 'POST')
+            ->map(fn (array $pair) => [$pair[0]->header('Idempotency-Key')[0] ?? null, $pair[0]['metadata']['payments_refund'] ?? null])
+            ->all();
+        $this->assertSame([[$first, $first], [$first, $first]], array_values($keys));
+        $this->assertDatabaseHas('payment_refund_requests', ['token' => $first, 'reference' => 're_retry']);
+    }
+
+    #[Test]
     public function mollie_failures_with_zero_refunded_release_and_reverse(): void
     {
         if (! class_exists(MockMollieClient::class)) {

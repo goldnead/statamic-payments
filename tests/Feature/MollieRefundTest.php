@@ -12,6 +12,7 @@ use Goldnead\StatamicPayments\Tests\TestCase;
 use Illuminate\Support\Facades\Event;
 use Mollie\Api\Fake\MockMollieClient;
 use Mollie\Api\Fake\MockResponse;
+use Mollie\Api\Http\Requests\CreatePaymentRefundRequest;
 use Mollie\Api\Http\Requests\GetPaginatedPaymentRefundsRequest;
 use Mollie\Api\Http\Requests\GetPaymentRequest;
 use PHPUnit\Framework\Attributes\Test;
@@ -135,6 +136,22 @@ class MollieRefundTest extends TestCase
             'paymentId' => 'tr_erstattet',
             'createdAt' => '2026-11-18T01:00:00+00:00',
         ];
+    }
+
+    #[Test]
+    public function a_refund_request_names_its_token_as_idempotency_key(): void
+    {
+        if (! class_exists(MockMollieClient::class)) {
+            $this->markTestSkipped('mollie/mollie-api-php v2 has no mock client');
+        }
+
+        $client = new MockMollieClient([
+            CreatePaymentRefundRequest::class => MockResponse::ok(self::refund('re_neu', '3.00', 'pending'), 're_neu'),
+        ]);
+
+        (new MollieGateway($client))->refund('tr_erstattet', 300, 'EUR', 'kennzeichen-1');
+
+        $client->assertSent(fn ($pending) => $pending->headers()->get('Idempotency-Key') === 'kennzeichen-1');
     }
 
     #[Test]

@@ -480,7 +480,7 @@ class MollieGateway implements ClosesCheckout, ListsSubscriptions, MandateGatewa
         );
     }
 
-    /** @return list<array{id:string,amount:int,token?:string,pending?:bool,failed?:bool}> */
+    /** @return list<array{id:string,amount:int,token?:string,pending?:bool,processing?:bool,failed?:bool}> */
     public function refundsFor(string $target, bool $includeUnsettled = false): array
     {
         try {

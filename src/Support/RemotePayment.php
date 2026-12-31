@@ -144,7 +144,7 @@ final readonly class RemotePayment
         /**
          * Refunds under way that this site did not ask for (provider's dashboard).
          *
-         * @var list<array{id:string,amount:int,pending?:bool}>
+         * @var list<array{id:string,amount:int,pending?:bool,processing?:bool}>
          */
         public array $pendingRefunds = [],
     ) {}

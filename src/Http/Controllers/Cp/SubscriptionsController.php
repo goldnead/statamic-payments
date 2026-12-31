@@ -3,10 +3,12 @@
 namespace Goldnead\StatamicPayments\Http\Controllers\Cp;
 
 use Goldnead\StatamicPayments\Http\Resources\Cp\SubscriptionsCollection;
+use Goldnead\StatamicPayments\Models\Payment;
 use Goldnead\StatamicPayments\Models\Subscription;
 use Goldnead\StatamicPayments\Support\Anrede;
 use Goldnead\StatamicPayments\Support\PurchaseSubject;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
@@ -112,9 +114,40 @@ class SubscriptionsController extends CpController
         // below, never from the request.
         $query->orderByRaw($column.' IS NULL asc')->orderBy($column, $direction);
 
-        return (new SubscriptionsCollection($query->paginate(Statamic::cpPerPage($request->get('perPage')))))
+        $page = $query->paginate(Statamic::cpPerPage($request->get('perPage')));
+        $this->addSwitchDifferences($page->getCollection());
+
+        return (new SubscriptionsCollection($page))
             ->columnPreferenceKey('statamic-payments.subscriptions.columns')
             ->additional(['meta' => ['activeFilterBadges' => $activeFilterBadges]]);
+    }
+
+    /**
+     * The difference charged for a switch, among the payments of its agreement.
+     *
+     * It is no cycle, so it carries no `subscription_id` (that column is what
+     * counts instalments) and the relation does not find it. Asked of the
+     * payment, which names its agreement from the first moment, and not of
+     * `meta.switches`: a switch finished by the sweep, released to the old
+     * product or left without an answer never lists its charge there.
+     *
+     * @param  Collection<int, Subscription>  $subscriptions
+     */
+    protected function addSwitchDifferences(Collection $subscriptions): void
+    {
+        $differences = Payment::query()
+            ->whereIn('meta->subscription_change->subscription_id', $subscriptions->modelKeys())
+            ->get()
+            ->groupBy(fn (Payment $payment) => (int) data_get($payment->meta, 'subscription_change.subscription_id'));
+
+        foreach ($subscriptions as $subscription) {
+            $own = $differences->get($subscription->getKey());
+
+            if ($own !== null) {
+                $subscription->setRelation('payments', $subscription->payments->merge($own)
+                    ->sortBy([['created_at', 'desc'], ['id', 'desc']])->values());
+            }
+        }
     }
 
     /**

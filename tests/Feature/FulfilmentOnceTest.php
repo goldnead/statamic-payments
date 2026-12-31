@@ -2,13 +2,18 @@
 
 namespace Goldnead\StatamicPayments\Tests\Feature;
 
+use Goldnead\StatamicPayments\Contracts\PaymentGateway;
 use Goldnead\StatamicPayments\Events\PaymentFailed;
 use Goldnead\StatamicPayments\Events\PaymentPaid;
 use Goldnead\StatamicPayments\Models\Payment;
+use Goldnead\StatamicPayments\Support\Abandonment;
 use Goldnead\StatamicPayments\Support\Checkout;
 use Goldnead\StatamicPayments\Support\Fulfilment;
+use Goldnead\StatamicPayments\Support\InvoiceDocument;
+use Goldnead\StatamicPayments\Support\Invoices;
 use Goldnead\StatamicPayments\Tests\TestCase;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Log;
 use PHPUnit\Framework\Attributes\Test;
 
 /**
@@ -28,6 +33,31 @@ class FulfilmentOnceTest extends TestCase
         return $payment;
     }
 
+    /**
+     * Was ein Rechnungs-Addon sieht, wenn es nach der Zahlung fragt.
+     *
+     * Das Addon schreibt selbst keine Rechnung, es reicht `Payment` an die
+     * registrierte Quelle weiter (`Invoices::forPayment()`); die Rechnung
+     * nimmt den Namen von dort. Der Test haelt darum fest, welchen Namen die
+     * Quelle zu sehen bekommt.
+     */
+    protected function nameSeenByTheInvoiceSource(Payment $payment): ?string
+    {
+        $seen = ['name' => 'nie gefragt'];
+
+        Invoices::forgetSources();
+        Invoices::extend(function (Payment $asked) use (&$seen): ?InvoiceDocument {
+            $seen['name'] = $asked->name;
+
+            return null;
+        });
+
+        Invoices::forPayment($payment->fresh());
+        Invoices::forgetSources();
+
+        return $seen['name'];
+    }
+
     #[Test]
     public function a_paid_payment_is_fulfilled(): void
     {
@@ -43,6 +73,106 @@ class FulfilmentOnceTest extends TestCase
         $this->assertSame(Payment::STATUS_PAID, $payment->status);
         $this->assertNotNull($payment->paid_at);
         Event::assertDispatchedTimes(PaymentPaid::class, 1);
+    }
+
+    #[Test]
+    public function the_providers_buyer_name_fills_an_empty_name(): void
+    {
+        $payment = app(Checkout::class)->start('noten-paket', ['email' => 'kaeufer@example.com'])?->payment;
+        $this->assertEmpty($payment->name);
+        $this->gateway->markPaid($payment->provider_id, name: 'Erika Mustermann');
+
+        app(Fulfilment::class)->handle($payment->provider_id);
+
+        $this->assertSame('Erika Mustermann', $payment->fresh()->name);
+    }
+
+    #[Test]
+    public function a_name_the_funnel_set_wins_over_the_providers(): void
+    {
+        $payment = app(Checkout::class)->start('noten-paket', ['email' => 'kaeufer@example.com', 'name' => 'Erika Funnel'])?->payment;
+        $this->gateway->markPaid($payment->provider_id, name: 'Karte Anderer');
+
+        app(Fulfilment::class)->handle($payment->provider_id);
+
+        $this->assertSame('Erika Funnel', $payment->fresh()->name);
+    }
+
+    #[Test]
+    public function a_blank_funnel_name_is_filled_and_an_overlong_one_is_cut(): void
+    {
+        $payment = app(Checkout::class)->start('noten-paket', ['email' => 'kaeufer@example.com'])?->payment;
+        $payment->forceFill(['name' => '   '])->save();
+        $this->gateway->markPaid($payment->provider_id, name: str_repeat('ä', 300));
+
+        app(Fulfilment::class)->handle($payment->provider_id);
+
+        $this->assertSame(str_repeat('ä', 255), $payment->fresh()->name);
+    }
+
+    #[Test]
+    public function session_first_then_an_invoice_without_a_name_keeps_the_name(): void
+    {
+        // Die andere Reihenfolge: die Checkout-Session gewinnt den Claim mit
+        // Namen, danach kommt `invoice.paid` ohne Namen.
+        Event::fake([PaymentPaid::class]);
+        $payment = app(Checkout::class)->start('noten-paket', ['email' => 'kaeufer@example.com'])?->payment;
+
+        $this->gateway->markPaid($payment->provider_id, name: 'Erika Mustermann');
+        app(Fulfilment::class)->handle($payment->provider_id);
+
+        $this->gateway->markPaid($payment->provider_id);
+        app(Fulfilment::class)->handle($payment->provider_id);
+
+        $this->assertSame('Erika Mustermann', $payment->fresh()->name);
+        Event::assertDispatchedTimes(PaymentPaid::class, 1);
+        $this->assertSame('Erika Mustermann', $this->nameSeenByTheInvoiceSource($payment));
+    }
+
+    #[Test]
+    public function a_name_that_arrives_with_the_second_delivery_is_still_taken_over(): void
+    {
+        // Abo bei Stripe: `invoice.paid` kann den Claim vor der
+        // Checkout-Session gewinnen. Die Rechnung nennt keinen Namen, die
+        // Session schon, kehrt aber bei `claimed === 0` zurueck.
+        $payment = app(Checkout::class)->start('noten-paket', ['email' => 'kaeufer@example.com'])?->payment;
+
+        $this->gateway->markPaid($payment->provider_id);
+        app(Fulfilment::class)->handle($payment->provider_id);
+        $this->assertEmpty($payment->fresh()->name);
+
+        Event::fake([PaymentPaid::class]);
+        $this->gateway->markPaid($payment->provider_id, name: 'Erika Mustermann');
+        app(Fulfilment::class)->handle($payment->provider_id);
+
+        $this->assertSame('Erika Mustermann', $payment->fresh()->name);
+        Event::assertNotDispatched(PaymentPaid::class);
+        $this->assertSame('Erika Mustermann', $this->nameSeenByTheInvoiceSource($payment));
+    }
+
+    #[Test]
+    public function a_later_delivery_does_not_overwrite_a_name_already_taken_over(): void
+    {
+        $payment = app(Checkout::class)->start('noten-paket', ['email' => 'kaeufer@example.com'])?->payment;
+
+        $this->gateway->markPaid($payment->provider_id, name: 'Erika Mustermann');
+        app(Fulfilment::class)->handle($payment->provider_id);
+
+        $this->gateway->markPaid($payment->provider_id, name: 'Karte Anderer');
+        app(Fulfilment::class)->handle($payment->provider_id);
+
+        $this->assertSame('Erika Mustermann', $payment->fresh()->name);
+    }
+
+    #[Test]
+    public function an_empty_provider_name_overwrites_nothing(): void
+    {
+        $payment = app(Checkout::class)->start('noten-paket', ['email' => 'kaeufer@example.com', 'name' => 'Erika Funnel'])?->payment;
+        $this->gateway->markPaid($payment->provider_id, name: null);
+
+        app(Fulfilment::class)->handle($payment->provider_id);
+
+        $this->assertSame('Erika Funnel', $payment->fresh()->name);
     }
 
     #[Test]
@@ -122,6 +252,108 @@ class FulfilmentOnceTest extends TestCase
 
         $this->assertSame(2, $attempts);
         $this->assertNotNull(Payment::first()->fulfilled_at);
+    }
+
+    #[Test]
+    public function a_failure_between_claim_and_event_gives_the_claim_back(): void
+    {
+        $payment = $this->paid();
+
+        // Nicht nur ein Listener kann werfen. Zwischen Claim und Ereignis
+        // laufen noch Schreibzugriffe und die Abbruch-Bereinigung. Wirft eine
+        // davon und der Claim bleibt stehen, sieht jede Wiederholung
+        // `claimed === 0` und schweigt: bezahlt, nie ausgeliefert.
+        $calls = 0;
+        $this->app->instance(Abandonment::class, new class($calls) extends Abandonment
+        {
+            public function __construct(private int &$calls) {}
+
+            public function settled(Payment $zahlung): void
+            {
+                if (++$this->calls === 1) {
+                    throw new \RuntimeException('database went away');
+                }
+            }
+        });
+
+        $paid = 0;
+        Event::listen(PaymentPaid::class, function () use (&$paid) {
+            $paid++;
+        });
+
+        try {
+            app(Fulfilment::class)->handle($payment->provider_id);
+            $this->fail('the exception should reach the caller, so the provider retries');
+        } catch (\RuntimeException) {
+            // expected
+        }
+
+        $this->assertSame(0, $paid);
+        $this->assertNull(Payment::first()->fulfilled_at, 'the claim must be released');
+
+        app(Fulfilment::class)->handle($payment->provider_id);
+
+        $this->assertSame(1, $paid);
+        $this->assertNotNull(Payment::first()->fulfilled_at);
+    }
+
+    #[Test]
+    public function a_save_that_throws_after_the_claim_gives_the_claim_back(): void
+    {
+        $payment = app(Checkout::class)->start('noten-paket', ['email' => 'kaeufer@example.com'])?->payment;
+        $this->gateway->markPaid($payment->provider_id, name: 'Erika Mustermann');
+
+        $throws = true;
+        Payment::saving(function () use (&$throws) {
+            if ($throws) {
+                throw new \RuntimeException('deadlock');
+            }
+        });
+
+        try {
+            app(Fulfilment::class)->handle($payment->provider_id);
+            $this->fail('the exception should reach the caller, so the provider retries');
+        } catch (\RuntimeException) {
+            // expected
+        }
+
+        $this->assertNull(Payment::first()->fulfilled_at, 'the claim must be released');
+
+        $throws = false;
+        Event::fake([PaymentPaid::class]);
+        app(Fulfilment::class)->handle($payment->provider_id);
+
+        Event::assertDispatchedTimes(PaymentPaid::class, 1);
+        $this->assertSame('Erika Mustermann', Payment::first()->name);
+    }
+
+    #[Test]
+    public function a_release_that_fails_too_keeps_the_original_exception(): void
+    {
+        $payment = $this->paid();
+
+        Event::listen(PaymentPaid::class, function () {
+            throw new \RuntimeException('the mail server is down');
+        });
+
+        $fulfilment = new class(app(PaymentGateway::class)) extends Fulfilment
+        {
+            protected function releaseClaim(Payment $payment): void
+            {
+                throw new \LogicException('connection lost');
+            }
+        };
+
+        Log::spy();
+
+        try {
+            $fulfilment->handle($payment->provider_id);
+            $this->fail('the original exception should reach the caller');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('the mail server is down', $e->getMessage());
+        }
+
+        Log::shouldHaveReceived('critical')->once();
     }
 
     #[Test]

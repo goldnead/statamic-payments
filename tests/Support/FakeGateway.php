@@ -166,8 +166,15 @@ class FakeGateway implements ListsSubscriptions, SubscriptionGateway
     /** @var array<string, string> agreement id => next charge date the provider reports */
     public array $nextPaymentDates = [];
 
+    /** The provider does not say how an agreement is doing, like a 503. */
+    public bool $subscriptionsUnavailable = false;
+
     public function fetchSubscription(string $customerReference, string $subscriptionId): RemoteSubscription
     {
+        if ($this->subscriptionsUnavailable) {
+            throw new ProviderUnavailable('503 while asking for an agreement');
+        }
+
         return new RemoteSubscription(
             providerId: $subscriptionId,
             status: $this->subscriptions[$subscriptionId]['status'] ?? Subscription::STATUS_CANCELLED,
@@ -393,7 +400,7 @@ class FakeGateway implements ListsSubscriptions, SubscriptionGateway
      * einer einmaligen. Getrennt angebbar, weil eine Folgeabbuchung ihr eigenes
      * Mandat zurueckmeldet und der Test genau das ausdruecken koennen muss.
      */
-    public function markPaid(string $providerId, ?string $email = null, ?string $cardLast4 = null, ?string $cardLabel = null, ?string $mandateId = null): void
+    public function markPaid(string $providerId, ?string $email = null, ?string $cardLast4 = null, ?string $cardLabel = null, ?string $mandateId = null, ?string $name = null): void
     {
         $this->remote[$providerId] = new RemotePayment(
             providerId: $providerId,
@@ -403,6 +410,7 @@ class FakeGateway implements ListsSubscriptions, SubscriptionGateway
             cardLast4: $cardLast4,
             cardLabel: $cardLabel,
             mandateId: $mandateId,
+            name: $name,
         );
     }
 
@@ -426,6 +434,26 @@ class FakeGateway implements ListsSubscriptions, SubscriptionGateway
             subscriptionId: $bisher?->subscriptionId,
             chargedBackCent: $amountCent,
             chargebackReference: $reference,
+        );
+    }
+
+    /**
+     * Der Anbieter fuehrt Erstattungen an einer Zahlung (Mollie-Form: keine
+     * eigenen Ereignisse, die Liste haengt an der Zahlung).
+     *
+     * @param  list<array{id: string, amount: int}>  $refunds
+     */
+    public function markRefunded(string $providerId, array $refunds): void
+    {
+        $bisher = $this->remote[$providerId] ?? null;
+
+        $this->remote[$providerId] = new RemotePayment(
+            providerId: $providerId,
+            status: $bisher?->status ?? Payment::STATUS_PAID,
+            metadata: $bisher?->metadata ?? ($this->metadata[$providerId] ?? []),
+            email: $bisher?->email,
+            subscriptionId: $bisher?->subscriptionId,
+            refunds: $refunds,
         );
     }
 

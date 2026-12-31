@@ -136,6 +136,7 @@ class LegalCpTest extends TestCase
     #[Test]
     public function the_matched_payment_and_the_hints_travel_with_the_row(): void
     {
+        config(['statamic-payments.products.noten-paket.digital' => true]);
         $payment = Payment::create([
             'provider' => 'fake',
             'provider_id' => 'tr_abc',

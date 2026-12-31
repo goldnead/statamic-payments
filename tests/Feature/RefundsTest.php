@@ -6,6 +6,7 @@ use Goldnead\StatamicPayments\Events\PaymentRefunded;
 use Goldnead\StatamicPayments\Models\Payment;
 use Goldnead\StatamicPayments\Support\Refunds;
 use Goldnead\StatamicPayments\Tests\TestCase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use PHPUnit\Framework\Attributes\Test;
 
@@ -139,6 +140,102 @@ class RefundsTest extends TestCase
         // ganze Liste der Belastung mitbringt, ein zweites Mal.
         $this->assertFalse($dienst->record($veraltet, 5000, 're_1'));
         $this->assertSame(9000, $zahlung->fresh()->refunded_cent);
+    }
+
+    /**
+     * Anspruch und Buchung gehen gemeinsam durch oder gar nicht.
+     *
+     * Frueher lief der Anspruch (die Zeile in `payment_refunds`) in einer
+     * eigenen Anweisung vor der Buchung. Starb der Prozess oder warf die
+     * Datenbank dazwischen, stand der Anspruch fest und die Buchung fehlte:
+     * die erneute Zustellung fand die Kennung belegt, gab `false` zurueck, und
+     * die Erstattung tauchte nirgends auf.
+     */
+    #[Test]
+    public function a_failed_booking_gives_the_claim_back_so_the_redelivery_books_it(): void
+    {
+        Event::fake([PaymentRefunded::class]);
+
+        $zahlung = $this->zahlung();
+
+        $stirbt = new class extends Refunds
+        {
+            protected function book(Payment $payment, int $amountCent): int
+            {
+                throw new \RuntimeException('Datenbank weg zwischen Anspruch und Buchung');
+            }
+        };
+
+        try {
+            $stirbt->record($zahlung, 3000, 're_1');
+            $this->fail('Die Buchung haette werfen muessen.');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('Datenbank weg zwischen Anspruch und Buchung', $e->getMessage());
+        }
+
+        $this->assertSame(0, DB::table('payment_refunds')->count());
+        $this->assertSame(0, $zahlung->fresh()->refunded_cent);
+
+        // Die Zustellung kommt wieder und wird diesmal gebucht.
+        $this->assertTrue(app(Refunds::class)->record($zahlung->fresh(), 3000, 're_1'));
+        $this->assertSame(3000, $zahlung->fresh()->refunded_cent);
+        Event::assertDispatchedTimes(PaymentRefunded::class, 1);
+    }
+
+    #[Test]
+    public function a_listener_that_throws_lets_the_next_delivery_book_the_refund_again(): void
+    {
+        // Wirft ein Listener auf `PaymentRefunded` (Zugang entziehen, Mail),
+        // blieben Anspruch und Buchung sonst stehen. Die naechste Zustellung
+        // faende die Kennung belegt und schwiege: Geld zurueck, Zugang offen.
+        $zahlung = $this->zahlung();
+        $versuche = 0;
+
+        Event::listen(PaymentRefunded::class, function () use (&$versuche) {
+            if (++$versuche === 1) {
+                throw new \RuntimeException('entitlements down');
+            }
+        });
+
+        try {
+            app(Refunds::class)->record($zahlung, 10000, 're_voll');
+            $this->fail('the exception should reach the caller, so the provider redelivers');
+        } catch (\RuntimeException) {
+            // erwartet
+        }
+
+        $this->assertSame(0, $zahlung->fresh()->refunded_cent, 'the booking must be rolled back');
+
+        $this->assertTrue(app(Refunds::class)->record($zahlung->fresh(), 10000, 're_voll'));
+        $this->assertSame(2, $versuche);
+        $this->assertSame(10000, $zahlung->fresh()->refunded_cent);
+        $this->assertSame(['re_voll'], $zahlung->fresh()->meta['refunds']);
+    }
+
+    #[Test]
+    public function rolling_back_one_refund_keeps_an_earlier_one(): void
+    {
+        $zahlung = $this->zahlung();
+        $dienst = app(Refunds::class);
+
+        $dienst->record($zahlung, 3000, 're_frueh');
+        $vorher = $zahlung->fresh()->refunded_at;
+
+        Event::listen(PaymentRefunded::class, function () {
+            throw new \RuntimeException('entitlements down');
+        });
+
+        try {
+            $dienst->record($zahlung->fresh(), 2000, 're_spaet');
+        } catch (\RuntimeException) {
+            // erwartet
+        }
+
+        $frisch = $zahlung->fresh();
+        $this->assertSame(3000, $frisch->refunded_cent);
+        $this->assertNotNull($frisch->refunded_at);
+        $this->assertSame(['re_frueh'], $frisch->meta['refunds']);
+        $this->assertNotNull($vorher);
     }
 
     #[Test]

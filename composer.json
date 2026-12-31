@@ -54,12 +54,15 @@
     },
     "require-dev": {
         "goldnead/statamic-brand-context": "^1.13",
-        "goldnead/statamic-entitlements": "^1.1",
+        "goldnead/statamic-entitlements": "^1.8.4",
         "goldnead/statamic-webhook-manager": "^2.9",
         "larastan/larastan": "^3.0",
         "laravel/pint": "^1.18",
         "orchestra/testbench": "^10.0|^11.0",
         "phpunit/phpunit": "^11.0|^12.0"
+    },
+    "conflict": {
+        "goldnead/statamic-entitlements": "<1.8.4"
     },
     "suggest": {
         "goldnead/statamic-brand-context": "Edit the reporting addresses, withdrawal texts and customer account defaults in the Control Panel instead of the config file. Needs >= 1.13; older versions do not apply this addon's settings at all on a single-brand install",

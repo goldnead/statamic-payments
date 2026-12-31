@@ -60,6 +60,8 @@ checkout.session.expired
 invoice.paid
 invoice.payment_failed
 charge.refunded
+refund.updated
+refund.failed
 charge.dispute.created
 ```
 
@@ -89,21 +91,17 @@ command: delete rows older than a month on whatever schedule the site already ru
 DB::table('payment_webhook_events')->where('created_at', '<', now()->subMonth())->delete();
 ```
 
-To make Stripe the site's provider, bind it:
+To make Stripe the site's provider, switch it on:
 
-```php
-// A host service provider
-$this->app->bind(
-    \Goldnead\StatamicPayments\Contracts\PaymentGateway::class,
-    fn () => new \Goldnead\StatamicPayments\Gateways\StripeGateway(
-        // The cast matters: an unset `STRIPE_KEY` is null, and the constructor
-        // takes a string.
-        (string) config('statamic-payments.stripe.key'),
-    ),
-);
+```dotenv
+STATAMIC_PAYMENTS_PROVIDER=stripe
 ```
 
-Existing Mollie rows keep working: they say `mollie`, and that is what is asked about them.
+One provider takes new payments at a time. A site that binds `PaymentGateway` itself keeps its own
+binding, and this setting is then ignored.
+
+Existing Mollie rows keep working: they say `mollie`, and that is what is asked about them. Leave
+`MOLLIE_KEY` set, so refunds and running subscriptions on them still go through.
 
 ### A third provider
 
@@ -117,6 +115,14 @@ app(\Goldnead\StatamicPayments\Support\Gateways::class)
 A handle nobody registered **throws**. That is deliberate: quietly handing it to the default gateway
 is how a webhook from the second provider gets asked about by the first, is told "not mine", and
 leaves a paid order undelivered with nothing in the log.
+
+### Money that goes to somebody else
+
+A site that sells for others, each on an account of their own (Mollie Connect), registers its own
+adapter as above and writes the seller's name into the payment's `meta` as `sold_by`. Such a payment
+is fulfilled and refunded like any other, but it is not this site's sale: the revenue figures leave
+it out, and its buyer is not sent to LeadHub. Somebody who is a contact already still has it in their
+timeline and totals there, because LeadHub also reads the payments itself (as of 2.19).
 
 ### What is not in here
 
@@ -256,10 +262,8 @@ knows whether the buyer got anything for it. The **Filters** menu has one entry 
 case: *Paid, not fulfilled*. It survives sorting, paging and a reload, and it can be kept as a saved
 view.
 
-Read-only. *Making* a refund and *defending* a dispute belong at the provider, where the record is
-complete and where somebody with the authority to move money does it. What this screen shows is
-what happened afterwards: a refund recorded, a chargeback recorded, and whether the access went
-with it.
+The payment detail page offers a two-step refund for Stripe and Mollie to users with the
+additional permission `refund payments`. Disputes stay in the provider dashboard.
 
 Access is the `access payments utility` permission, which appears in Statamic's own permission list
 once the addon is installed.
@@ -460,11 +464,17 @@ withdrawal, one mail, one time.
 happens after confirmation, on the server, on an unambiguous hit only (address,
 case-insensitively, plus our id or the provider's id), and the result reaches
 you and not the consumer. An unmatched declaration is still a declaration and
-still acknowledged. A recorded consent under § 356 Abs. 6 on the matched
-payment is passed to you as a **hint** (`right_expired_hint`), never asserted
-to the consumer beforehand; so is a declaration arriving after
-`withdrawal.days` (default 14) from the payment. Whether the right has run is a
-question for a person with the file in front of them.
+still acknowledged. `WithdrawalConfirmed` carries `withdrawal` and the nullable `payment`.
+If a listener throws, repeating confirmation retries the event without resending the two emails.
+Listeners must tolerate redelivery. The checkout stores the digital flag on each line. The consent
+hint (`right_expired_hint`) requires every item to be marked `digital: true` in its metadata.
+For older orders without items the payment product is checked.
+
+Bind `Goldnead\StatamicPayments\Contracts\GoodsReceipt` in the container to supply the receipt date
+through `receivedAt(Payment $payment): ?DateTimeInterface`. The merchant hint counts `withdrawal.days`
+(default 14) from that date. For goods and mixed baskets a missing date leaves the period unknown.
+Digital purchases and unclassified legacy orders without items or a receipt service retain the
+fallback to `paid_at`, then `created_at`. A failing receipt service leaves the period unknown.
 
 **Put the link in the footer, on every page, labelled „Vertrag widerrufen".**
 § 356a Abs. 1 wants the button „während des Laufs der Widerrufsfrist auf der
@@ -591,14 +601,21 @@ cost a wrong price, not a payment the provider rejects.
 
 ## Refunds
 
-This addon does not *make* refunds. That happens in the provider's dashboard, where somebody with
-the authority to move money does it — a button for it behind a Control Panel permission would be a
-way to refund a customer by misclicking. What it does is take note, so everything downstream can
-react:
+CP refunds require an active brand matching the payment. Payments without a brand cannot be
+refunded in the CP. Select quantities on a paid order, review the total and confirm within ten minutes.
+The server calculates the amount from the remaining unit counts and line discounts, including
+shipping. Stripe Checkout sessions and invoices require a read during review to resolve the
+PaymentIntent or charge. Only Stripe refunds marked `succeeded` are booked. Subscribe to
+`refund.updated` and `refund.failed` to settle pending refunds or release failed requests.
+Confirmation submits one refund request. A pending request blocks further submissions for this
+payment. Check the provider before manually reconciling an uncertain or cancelled request in
+`payment_refund_requests`. Mollie bookings wait for `refunded`.
 
-```php
-app(Refunds::class)->record($payment, 3000, 're_provider_id');
-```
+`PaymentRefunded::$lines` and `payment_refunds.lines` contain the allocation as a list of
+`payment_item_id`, `quantity` and `amount_cent` values. Dashboard refunds are still recorded
+by provider reference with `lines` set to null. An unallocated amount blocks further line selection
+in the CP because the remaining quantities are unknown. To record a movement already made elsewhere,
+use `app(Refunds::class)->record($payment, 3000, 're_provider_id')`.
 
 An **amount and a time**, never a status. An order half repaid is still a paid order — the money
 moved and the thing was delivered — and a status forced to choose between "paid" and "refunded"
@@ -613,6 +630,9 @@ line of the order is revoked with a reason. This is the one place in the bridge 
 cancelled subscription keeps its paid period, because it *was* paid for; a refund is the opposite
 fact. A **partial** refund leaves access alone: half the money back is not half a course, and there
 is no honest way to withdraw half an access.
+
+If a full refund **fails after the order was delivered**, the access stays withdrawn. Restoring it is
+a human decision, as after a won dispute. The log says so once, with the payment and the refund.
 
 ## Chargebacks
 
@@ -977,9 +997,70 @@ Three rules, and each of them is deliberately *not* the obvious thing:
 - **Cancelling is not revoking.** Somebody who cancels has paid for the period they are in and keeps
   it to the end. Revoking would take away time they bought, and in the sibling a revocation carries a
   reason precisely because it means "taken away deliberately".
-- **A renewal without a date from the provider changes nothing**, and says so in the log. The
-  provider knows when it will charge again; a guess here is a grant that ends too early or too late,
-  and either way the customer finds out first.
+- **A renewal without a new date from the provider changes nothing**, says so in the log and stays
+  open on the payment (`meta.renewal_pending`). A date that is not after the day of the payment is
+  not a new one. The provider knows when it will charge again; a guess here is a grant that ends too
+  early or too late, and either way the customer finds out first.
+
+### Catching up what stayed open
+
+Two steps after a payment can fail while the payment itself stands: the subscription step (counting
+a cycle, starting or replacing an agreement) and the renewal of the access. Each leaves a note on
+the payment, `meta.agreement_pending` or `meta.renewal_pending`, and this command does the open step
+again:
+
+```bash
+php artisan payments:agreement-catch-up --dry-run   # lists, changes nothing
+php artisan payments:agreement-catch-up
+```
+
+**Nothing is scheduled for you.** Without the command an open renewal stays open: paid, and without
+the access. Schedule it:
+
+```php
+Schedule::command('payments:agreement-catch-up')->hourly()->withoutOverlapping();
+```
+
+It can be run again at any time. It delivers nothing a second time and counts a cycle at most once.
+It exits non-zero while a payment is still open and names the payment ids, so let the scheduler
+report failures.
+
+What it does with an open renewal:
+
+| Situation | Result |
+|---|---|
+| The end was noted when the cycle was paid | the access is renewed to that date |
+| No end was noted | the provider is asked again. Its date counts if it is after the payment and at most one interval later (plus three days for months of different length) |
+| No such date | nothing is renewed, the note stays, the command exits non-zero |
+| The access has no end, or already reaches further | left as it is, the note goes |
+| The cycle was refunded or charged back in full, or the access was withdrawn since | stays closed, the note goes |
+| Paused since, with `pause.access` = `immediate` | stays closed, the note goes; resuming renews it |
+| Switched to another product since | the product of the payment is renewed, not the new one |
+| Cancelled since | the paid period is renewed, with an end |
+
+Its limits:
+
+- **The last instalment may never get a date.** A provider that names no next charge after the last
+  one leaves the renewal open, and every run exits non-zero until a person decides. Set the end by
+  hand and run the command again:
+
+  ```php
+  $payment = \Goldnead\StatamicPayments\Models\Payment::findOrFail($id);
+  $meta = $payment->meta;
+  $meta['renewal_pending']['until'] = '2027-03-22'; // the end you decided on
+  $payment->forceFill(['meta' => $meta])->save();
+  ```
+
+- After a switch, or once the provider has charged again, its date belongs to something else and is
+  not used. A later paid cycle settles the older one when it carries the access far enough;
+  otherwise the end has to be set by hand as above.
+- A product that is no longer in the catalogue stays open: nobody can say what it grants.
+- `pause.access` is read when the command runs, not as it was on the day of the pause.
+- Cycles lost before the note existed carry none and are not found.
+- A cycle that could not be counted before its agreement ended is treated as a straggler: not
+  counted, not renewed, and the command reports success for it.
+- `EntitlementRenewed` can fire more than once for one cycle, also when two runs work at the same
+  time. Listeners that send mail should check. Keep `withoutOverlapping()`.
 
 ## Abandoned checkouts
 
@@ -1342,6 +1423,7 @@ is paid. What was left of its period moves the new agreement's first charge back
 |---|---|---|
 | `products` | **none** | Nothing can be bought. An addon that shipped prices would be wrong about every site. |
 | `currency` | `EUR` | Must match what your provider account accepts. |
+| `provider` | `STATAMIC_PAYMENTS_PROVIDER`, `mollie` | Who takes new payments: `mollie` or `stripe`. |
 | `return_url` | `/danke` | Where the buyer lands after paying. **Not** where fulfilment happens. |
 | `rate_limit` | `60` | Per minute, per IP, on both webhook endpoints. |
 | `stripe.key` | `STRIPE_KEY` | Empty, and the Stripe adapter refuses to talk rather than half-working. Unused on a Mollie-only site. |

@@ -3,6 +3,7 @@
 namespace Goldnead\StatamicPayments\Http\Controllers;
 
 use Goldnead\StatamicPayments\Support\Fulfilment;
+use Goldnead\StatamicPayments\Support\Gateways;
 use Goldnead\StatamicPayments\Support\ProviderUnavailable;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -26,7 +27,7 @@ class WebhookController
      * refused connection), and a listener throwing (left to reach the error
      * handler; the fulfilment claim is released for the next delivery).
      */
-    public function __invoke(Request $request, Fulfilment $fulfilment): JsonResponse
+    public function __invoke(Request $request, Gateways $gateways): JsonResponse
     {
         $id = $request->input('id');
 
@@ -34,8 +35,16 @@ class WebhookController
             return response()->json(['message' => __('statamic-payments::messages.missing_payment_id')], 422);
         }
 
+        // Stripe has its own signed endpoint, so on a site that sells through
+        // Stripe a call here is about an older Mollie order (a renewal, a
+        // refund). Asking Stripe about it would leave a paid cycle unbooked.
+        $gateway = $gateways->resolve('');
+        if ($gateway->provider() === 'stripe') {
+            $gateway = $gateways->resolve('mollie');
+        }
+
         try {
-            $fulfilment->handle($id);
+            app()->makeWith(Fulfilment::class, ['gateway' => $gateway])->handle($id);
         } catch (ProviderUnavailable $e) {
             // Mollie could not be asked, so nothing is known about this
             // payment yet. A 5xx is the one answer that makes Mollie call again

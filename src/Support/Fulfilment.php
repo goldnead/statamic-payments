@@ -2,14 +2,18 @@
 
 namespace Goldnead\StatamicPayments\Support;
 
+use Goldnead\StatamicPayments\Contracts\HoldsStock;
 use Goldnead\StatamicPayments\Contracts\PaymentGateway;
 use Goldnead\StatamicPayments\Events\PaymentFailed;
 use Goldnead\StatamicPayments\Events\PaymentPaid;
 use Goldnead\StatamicPayments\Events\SubscriptionCycleFailed;
+use Goldnead\StatamicPayments\Integrations\EntitlementsBridge;
 use Goldnead\StatamicPayments\Models\Payment;
 use Goldnead\StatamicPayments\Models\PaymentItem;
 use Goldnead\StatamicPayments\Models\Subscription;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use PDOException;
 use Throwable;
 
 /**
@@ -34,7 +38,23 @@ use Throwable;
  */
 class Fulfilment
 {
+    private bool $onlyFulfil = false;
+
     public function __construct(protected PaymentGateway $gateway) {}
+
+    /**
+     * Fulfil or change nothing.
+     *
+     * For a payment already known to be paid that a refund held back. An answer
+     * other than `paid` is unclear there, not a failed payment: written to the
+     * row, the redelivery would no longer recognise it as waiting.
+     */
+    public function onlyFulfil(): static
+    {
+        $this->onlyFulfil = true;
+
+        return $this;
+    }
 
     /**
      * @param  bool  $announcedFailure  whether the provider's own event said this charge failed
@@ -77,7 +97,7 @@ class Fulfilment
         // is a customer paying every month into a system that has no record of
         // it. The evidence is the agreement, not the caller: the subscription id
         // comes from the provider's own answer.
-        $payment ??= $this->openCycle($providerId, $remote);
+        $payment ??= DB::transaction(fn () => $this->openCycle($providerId, $remote));
 
         if (! $payment) {
             // A payment this site never created. Nothing to fulfil, and nothing
@@ -107,6 +127,10 @@ class Fulfilment
         // Vor der Statusfrage, und mit Absicht: eine zurueckgebuchte Zahlung
         // steht beim Anbieter weiter auf `paid`. Wer erst unten einsteigt,
         // erfuellt sie noch einmal und merkt von der Rueckbuchung nichts.
+        foreach ($remote->failedRefunds ?? [] as $failure) {
+            app(Refunds::class)->releaseFailed($payment, $failure);
+        }
+
         $this->noteChargeback($payment, $remote);
 
         // Und danach nicht mehr erfuellen.
@@ -129,7 +153,7 @@ class Fulfilment
         }
 
         if (! $remote || ! $remote->isPaid()) {
-            if ($remote) {
+            if ($remote && ! $this->onlyFulfil) {
                 $this->recordUnpaid($payment, $remote);
                 $this->announceFailedCycle($payment, $remote, $announcedFailure);
             }
@@ -137,7 +161,38 @@ class Fulfilment
             return $payment;
         }
 
-        return $this->fulfilOnce($payment, $remote);
+        $payment = $this->fulfilOnce($payment, $remote);
+
+        // Nach der Erfuellung, mit Absicht: eine erstattete Mollie-Zahlung
+        // steht weiter auf `paid`. Kommt die erste erfolgreiche Zustellung
+        // erst nach einer vollen Erstattung, wird so erst gewaehrt und dann
+        // entzogen. Andersherum liefe `WithdrawOnRefund` ins Leere und der
+        // Zugang bliebe offen.
+        $this->noteRefunds($payment, $remote);
+
+        return $payment->fresh() ?? $payment;
+    }
+
+    /**
+     * Erstattungen, wenn der Anbieter welche an der Zahlung fuehrt.
+     *
+     * Mollie meldet sie nicht als eigenes Ereignis, sondern ruft den Webhook
+     * der Zahlung auf; die Liste kommt deshalb mit {@see RemotePayment}.
+     * Stripe hat eigene Ereignisse und liefert hier nichts. Jede Erstattung
+     * unter ihrer eigenen Kennung: {@see Refunds::record()} bucht eine
+     * bekannte kein zweites Mal.
+     */
+    protected function noteRefunds(Payment $payment, RemotePayment $remote): void
+    {
+        if ($remote->refunds === []) {
+            return;
+        }
+
+        $refunds = app(Refunds::class);
+
+        foreach ($remote->refunds as $refund) {
+            $refunds->fromProvider($payment, $refund);
+        }
     }
 
     /**
@@ -267,6 +322,10 @@ class Fulfilment
             //
             // So a gateway that says "ask again later" is allowed to say it,
             // and the caller decides what to do about it.
+            throw $e;
+        } catch (PDOException $e) {
+            // This site's own database, asked on the way by an adapter. It says
+            // nothing about the payment either, and a 200 would end the retries.
             throw $e;
         } catch (Throwable $e) {
             // Most often a 404 for an id this account never issued, which is
@@ -484,7 +543,8 @@ class Fulfilment
         // `times_charged` zählt die bereits verbuchten Zyklen; die erste Rate
         // war die Erstzahlung, diese hier ist somit `times_charged + 2`.
         // Gezählt wird vor `recordCycle()`, das gleich danach hochzählt.
-        $katalog = app(Catalogue::class)->find($subscription->product);
+        $catalogue = app(Catalogue::class);
+        $katalog = $catalogue->find($subscription->product);
         $name = is_string($katalog['name'] ?? null) && $katalog['name'] !== ''
             ? $katalog['name']
             : $subscription->product;
@@ -505,6 +565,10 @@ class Fulfilment
             'discount_cent' => $abzug,
             'kind' => PaymentItem::KIND_PRIMARY,
         ]);
+
+        if ($katalog !== null && app()->bound(HoldsStock::class)) {
+            Stock::holdCycle($payment, $catalogue->physicalHandles($katalog));
+        }
 
         return $payment;
     }
@@ -552,6 +616,26 @@ class Fulfilment
         ];
     }
 
+    /**
+     * End a payment the provider never answered.
+     *
+     * Nobody got an address to pay at, so it ends like a checkout that expired
+     * and frees what it holds: the stock here, a coupon through `PaymentFailed`.
+     * False if it moved on meanwhile; the model then carries its current state.
+     */
+    public function expireUnanswered(Payment $payment): bool
+    {
+        $ended = Payment::query()->whereKey($payment->getKey())->where('status', Payment::STATUS_INITIATED)
+            ->update(['status' => Payment::STATUS_EXPIRED]) === 1;
+        $payment->refresh();
+
+        if ($ended) {
+            $this->recordUnpaid($payment, new RemotePayment((string) $payment->provider_id, Payment::STATUS_EXPIRED));
+        }
+
+        return $ended;
+    }
+
     protected function recordUnpaid(Payment $payment, RemotePayment $remote): void
     {
         if ($payment->isFulfilled()) {
@@ -564,7 +648,10 @@ class Fulfilment
         }
 
         if ($payment->status !== $remote->status) {
-            $payment->forceFill(['status' => $remote->status])->save();
+            if (! Payment::query()->whereKey($payment->id)->whereNull('fulfilled_at')
+                ->update(['status' => $remote->status])) {
+                return;
+            }
             $payment = $payment->fresh() ?? $payment;
         }
 
@@ -572,12 +659,14 @@ class Fulfilment
             return;
         }
 
+        Stock::release($payment);
+
         // Same conditional-update claim as fulfilment, for the same reason: two
         // deliveries arriving together both read `open` and would both announce
         // the failure. A "your payment failed" mail twice is a support ticket.
         $claimed = Payment::query()
             ->whereKey($payment->getKey())
-            ->whereNull('failed_notified_at')
+            ->whereNull('fulfilled_at')->whereNull('failed_notified_at')
             ->update(['failed_notified_at' => now(), 'updated_at' => now()]);
 
         if ($claimed === 0) {
@@ -607,32 +696,153 @@ class Fulfilment
         ));
     }
 
-    protected function fulfilOnce(Payment $payment, RemotePayment $remote): Payment
+    protected function fulfilOnce(Payment $payment, RemotePayment $remote, bool $retry = true): Payment
     {
         // The claim is staked in the database, not in PHP. A read-then-write
         // ("is it fulfilled? no, then fulfil") loses to a second request that
         // reads before the first writes — which is exactly what a redelivery
         // arriving twice within milliseconds looks like.
-        $claimed = Payment::query()
-            ->whereKey($payment->getKey())
-            ->whereNull('fulfilled_at')
-            ->update([
-                'status' => Payment::STATUS_PAID,
-                'paid_at' => now(),
-                'fulfilled_at' => now(),
-                'updated_at' => now(),
-            ]);
+        [$claimed, $payment] = DB::transaction(function () use ($payment) {
+            $now = now();
+            $claimed = Payment::query()
+                ->whereKey($payment->getKey())
+                ->where(fn ($q) => $q->where('amount_cent', 0)->orWhereColumn('refunded_cent', '<', 'amount_cent'))
+                ->whereNull('charged_back_at')->whereNull('fulfilled_at')
+                ->update([
+                    'status' => Payment::STATUS_PAID,
+                    'paid_at' => $now,
+                    'fulfilled_at' => $now,
+                    'updated_at' => $now,
+                ]);
 
-        $payment = $payment->fresh() ?? $payment;
+            $payment = $payment->fresh() ?? $payment;
+
+            if ($claimed) {
+                Stock::commit($payment);
+            }
+
+            return [$claimed, $payment];
+        });
+
+        // A Stripe refund may have arrived first. Keep the payment history
+        // without granting access or triggering the invoice listeners.
+        if ($claimed === 0 && ! $payment->fulfilled_at && $payment->amount_cent > 0
+            && $payment->refunded_cent >= $payment->amount_cent) {
+            Payment::query()->whereKey($payment->id)->whereNull('fulfilled_at')
+                ->whereColumn('refunded_cent', '>=', 'amount_cent')
+                ->update(['status' => Payment::STATUS_PAID, 'paid_at' => $payment->paid_at ?? now()]);
+
+            $payment = $payment->fresh() ?? $payment;
+
+            if ($payment->fulfilled_at || $payment->refunded_cent >= $payment->amount_cent) {
+                return $payment;
+            }
+        }
+
+        // The refund that blocked the claim failed in the meantime. Its own
+        // event saw a payment that was not paid yet and left it alone, so this
+        // delivery tries once more. Decided on the row, not on the number of
+        // changed rows: MySQL can report 0 for a match that changes nothing.
+        if ($claimed === 0 && $retry && ! $payment->fulfilled_at && $payment->charged_back_at === null
+            && $payment->refunded_cent < $payment->amount_cent) {
+            return $this->fulfilOnce($payment, $remote, false);
+        }
 
         if ($claimed === 0) {
             // Someone else already has it. Not an error — the ordinary result
             // of a provider doing its job — so it is silent.
+            //
+            // Nur den Namen noch nachtragen, wenn keiner da ist. Bei einem
+            // Stripe-Abo kann `invoice.paid` den Claim vor der Checkout-Session
+            // gewinnen; die Rechnung nennt keinen Namen, die Session schon.
+            // Ohne diese Zeile ginge er fuer immer verloren. Als bedingtes
+            // UPDATE, damit ein gleichzeitiger Gewinner nichts verliert.
+            if ($remote->name !== null && trim($remote->name) !== '' && trim((string) $payment->name) === '') {
+                Payment::query()
+                    ->whereKey($payment->getKey())
+                    ->where(fn ($q) => $q->whereNull('name')->orWhereRaw('trim(name) = ?', ['']))
+                    ->update(['name' => mb_substr(trim($remote->name), 0, 255), 'updated_at' => now()]);
+
+                $payment = $payment->fresh() ?? $payment;
+            }
+
             return $payment;
         }
 
+        // Alles zwischen Claim und Ereignis steht unter derselben Freigabe wie
+        // der Dispatch. Wirft ein Schreibzugriff oder die Abbruch-Bereinigung,
+        // bliebe der Claim sonst stehen: jede Wiederholung saehe
+        // `claimed === 0` und schwiege, bezahlt und nie ausgeliefert.
+        try {
+            $payment = $this->recordWhatTheProviderSaid($payment, $remote);
+
+            // Wer doch noch bezahlt, ist nicht mehr abgesprungen. Vor dem Ereignis,
+            // damit ein Listener, der `abandoned_notified_at` liest, die Wahrheit
+            // sieht und nicht die Geschichte.
+            app(Abandonment::class)->settled($payment);
+
+            Stock::announceUnavailable($payment);
+            PaymentPaid::dispatch($payment);
+        } catch (Throwable $e) {
+            // Give the claim back and let the provider try again. The
+            // alternative — keeping it — books the order as fulfilled while
+            // nothing was delivered, and no retry ever comes.
+            try {
+                $this->releaseClaim($payment);
+
+                Log::error('statamic-payments: fulfilment failed after the claim; the claim was released for redelivery.', [
+                    'payment_id' => $payment->getKey(),
+                    'exception' => $e->getMessage(),
+                ]);
+            } catch (Throwable $freigabe) {
+                // Oft dieselbe verlorene Verbindung, an der eben schon etwas
+                // starb. Ohne diesen Fang ginge der urspruengliche Fehler
+                // verloren, und der Claim steht noch: ein Mensch muss ran.
+                Log::critical('statamic-payments: fulfilment failed after the claim and releasing the claim failed too; the payment is marked fulfilled but nothing was delivered. Check it by hand.', [
+                    'payment_id' => $payment->getKey(),
+                    'original' => $e->getMessage(),
+                    'release' => $freigabe->getMessage(),
+                ]);
+            }
+
+            // Immer der urspruengliche Fehler, nie der Ersatz.
+            throw $e;
+        }
+
+        $this->followTheAgreement($payment, $remote);
+
+        return $payment->fresh() ?? $payment;
+    }
+
+    /**
+     * Was der Anbieter zu dieser Zahlung belegt, in die freien Spalten.
+     *
+     * Laeuft nach dem Claim und vor `PaymentPaid`, innerhalb der Freigabe in
+     * `fulfilOnce()`: wirft hier etwas, wird der Claim zurueckgegeben.
+     */
+    protected function releaseClaim(Payment $payment): void
+    {
+        Payment::query()
+            ->whereKey($payment->getKey())
+            ->update([
+                'fulfilled_at' => null,
+                'updated_at' => now(),
+            ]);
+    }
+
+    protected function recordWhatTheProviderSaid(Payment $payment, RemotePayment $remote): Payment
+    {
         if ($remote->email && ! $payment->email) {
             $payment->forceFill(['email' => $remote->email])->save();
+            $payment = $payment->fresh() ?? $payment;
+        }
+
+        // Der Name, aber nur wenn keiner da ist: ein vom Funnel gesetzter hat
+        // Vorrang, ein leerer des Anbieters ueberschreibt nichts.
+        if ($remote->name !== null && trim($remote->name) !== '' && trim((string) $payment->name) === '') {
+            // Die Spalte ist varchar(255); ein ueberlanger Fremdwert darf die
+            // Auslieferung nach dem Claim nicht werfen lassen.
+            $payment->forceFill(['name' => mb_substr(trim($remote->name), 0, 255)])->save();
             $payment = $payment->fresh() ?? $payment;
         }
 
@@ -716,32 +926,7 @@ class Fulfilment
             ]);
         }
 
-        // Wer doch noch bezahlt, ist nicht mehr abgesprungen. Vor dem Ereignis,
-        // damit ein Listener, der `abandoned_notified_at` liest, die Wahrheit
-        // sieht und nicht die Geschichte.
-        app(Abandonment::class)->settled($payment);
-
-        try {
-            PaymentPaid::dispatch($payment);
-        } catch (Throwable $e) {
-            // Give the claim back and let the provider try again. The
-            // alternative — keeping it — books the order as fulfilled while
-            // nothing was delivered, and no retry ever comes.
-            Payment::query()
-                ->whereKey($payment->getKey())
-                ->update(['fulfilled_at' => null, 'updated_at' => now()]);
-
-            Log::error('statamic-payments: a listener threw; the fulfilment claim was released for redelivery.', [
-                'payment_id' => $payment->getKey(),
-                'exception' => $e->getMessage(),
-            ]);
-
-            throw $e;
-        }
-
-        $this->followTheAgreement($payment, $remote);
-
-        return $payment->fresh() ?? $payment;
+        return $payment;
     }
 
     /**
@@ -759,29 +944,163 @@ class Fulfilment
      */
     protected function followTheAgreement(Payment $payment, RemotePayment $remote): void
     {
-        $subscriptions = app(Subscriptions::class);
+        try {
+            $this->bringTheAgreementUpToDate($payment, $remote);
+        } catch (Throwable $e) {
+            // Die Ausnahme selbst, nicht nur ihr Text: unter `exception`
+            // schreibt Laravel den Stacktrace mit. Und ein Marker an der Zeile,
+            // denn eine Logzeile allein sagt niemandem, welches Abo nie
+            // nachgezaehlt wurde. `payments:agreement-catch-up` zieht nach.
+            Log::error('statamic-payments: the agreement could not be brought up to date; the payment stands and is marked agreement_pending.', [
+                'payment_id' => $payment->getKey(),
+                'exception' => $e,
+            ]);
+
+            $this->markAgreementPending($payment, $e);
+        }
+    }
+
+    /**
+     * Alles nachholen, was an dieser Zahlung als offen vermerkt ist: den
+     * Abo-Schritt (`agreement_pending`), dann die Verlaengerung des Zugangs
+     * (`renewal_pending`). Eines haelt das andere nicht auf.
+     *
+     * @return bool true, wenn danach nichts mehr offen ist
+     */
+    public function catchUp(Payment $payment): bool
+    {
+        $agreement = ! isset($payment->meta['agreement_pending']) || $this->catchUpAgreement($payment);
 
         try {
-            // A payment the provider made on its own: a cycle of a running
-            // agreement. The id comes from the provider, never from the caller.
-            if ($remote->subscriptionId) {
-                $subscriptions->recordCycle($payment, $remote->subscriptionId, $remote->metadata);
+            $renewal = Brands::runFor($payment->brand_id, fn () => app(EntitlementsBridge::class)->catchUpRenewal($payment));
+        } catch (Throwable $e) {
+            Log::error('statamic-payments: catching up a renewal failed again; the marker stays.', [
+                'payment_id' => $payment->getKey(),
+                'exception' => $e,
+            ]);
 
+            $renewal = false;
+        }
+
+        return $agreement && $renewal;
+    }
+
+    /**
+     * Den Abo-Schritt einer Zahlung nachholen, die `agreement_pending` traegt.
+     *
+     * Fragt den Anbieter erneut, statt sich auf irgendetwas Gespeichertes zu
+     * verlassen: ob die Zahlung ein Zyklus ist, sagt nur er. Liefert nichts aus
+     * und loest kein `PaymentPaid` aus, die Zahlung ist laengst erfuellt. Was
+     * hier laeuft, ist genau der Schritt, der damals gescheitert ist, und der
+     * ist auf beiden Wegen wiederholbar: `recordCycle()` zaehlt per bedingtem
+     * Update hoechstens einmal, `startFromPayment()` gibt ein schon angelegtes
+     * Abo zurueck.
+     *
+     * @return bool true, wenn der Schritt durchlief und der Marker weg ist
+     */
+    public function catchUpAgreement(Payment $payment): bool
+    {
+        try {
+            $remote = app(Gateways::class)->for($payment)->fetch((string) $payment->provider_id);
+
+            // Under the row's brand, as on the webhook path (`fulfilOnce()`): this
+            // runs from a console command with no brand current, and the events
+            // the agreement step fires are heard by brand-aware listeners.
+            Brands::runFor($payment->brand_id, fn () => $this->bringTheAgreementUpToDate($payment, $remote));
+        } catch (Throwable $e) {
+            Log::error('statamic-payments: catching up the agreement failed again; the marker stays.', [
+                'payment_id' => $payment->getKey(),
+                'exception' => $e,
+            ]);
+
+            $this->markAgreementPending($payment, $e);
+
+            return false;
+        }
+
+        try {
+            $zeile = Payment::query()->whereKey($payment->getKey())->first();
+
+            if ($zeile) {
+                $meta = $zeile->meta ?? [];
+                unset($meta['agreement_pending']);
+                $zeile->forceFill(['meta' => $meta])->saveQuietly();
+            }
+        } catch (Throwable $e) {
+            // Der Schritt ist durch, nur der Marker steht noch. Der naechste
+            // Lauf wiederholt den Schritt (wiederholbar, siehe oben) und
+            // raeumt dann auf; dieser Lauf darf daran nicht abbrechen.
+            Log::error('statamic-payments: the agreement was caught up but its marker could not be removed.', [
+                'payment_id' => $payment->getKey(),
+                'exception' => $e,
+            ]);
+
+            return false;
+        }
+
+        return true;
+    }
+
+    /** Der Abo-Schritt selbst. Wirft; die Aufrufer entscheiden, was das heisst. */
+    protected function bringTheAgreementUpToDate(Payment $payment, RemotePayment $remote): void
+    {
+        $subscriptions = app(Subscriptions::class);
+
+        // A payment the provider made on its own: a cycle of a running
+        // agreement. The id comes from the provider, never from the caller.
+        if ($remote->subscriptionId) {
+            $subscriptions->recordCycle($payment, $remote->subscriptionId, $remote->metadata);
+
+            return;
+        }
+
+        if ($payment->stock_status === 'unavailable') {
+            return;
+        }
+
+        // A first payment that carried the intention to start one. Only now
+        // is there a mandate to build it on.
+        // A product may end another agreement of the same buyer
+        // (`replaces`). What is left of the old period moves the new
+        // agreement's first charge back, so it is worked out first.
+        $replacements = app(SubscriptionReplacements::class);
+        $new = $subscriptions->startFromPayment($payment, $replacements->creditDays($payment));
+        $replacements->apply($payment, $new);
+    }
+
+    /**
+     * Den Reparatur-Marker setzen oder fortschreiben.
+     *
+     * `since` bleibt beim ersten Scheitern stehen, `attempts` zaehlt mit. Wirft
+     * selbst nie: wer hier scheitert, scheitert an derselben Datenbank, an der
+     * der Abo-Schritt gerade gestorben ist, und das darf die stehende Zahlung
+     * nicht mitreissen. Dann bleibt es bei der Logzeile oben, laut.
+     */
+    protected function markAgreementPending(Payment $payment, Throwable $e): void
+    {
+        try {
+            $zeile = Payment::query()->whereKey($payment->getKey())->first();
+
+            if (! $zeile) {
                 return;
             }
 
-            // A first payment that carried the intention to start one. Only now
-            // is there a mandate to build it on.
-            // A product may end another agreement of the same buyer
-            // (`replaces`). What is left of the old period moves the new
-            // agreement's first charge back, so it is worked out first.
-            $replacements = app(SubscriptionReplacements::class);
-            $new = $subscriptions->startFromPayment($payment, $replacements->creditDays($payment));
-            $replacements->apply($payment, $new);
-        } catch (Throwable $e) {
-            Log::error('statamic-payments: the agreement could not be brought up to date; the payment stands.', [
+            $meta = $zeile->meta ?? [];
+            $vorher = is_array($meta['agreement_pending'] ?? null) ? $meta['agreement_pending'] : [];
+
+            $meta['agreement_pending'] = [
+                'since' => $vorher['since'] ?? now()->toIso8601String(),
+                'last_attempt_at' => now()->toIso8601String(),
+                'attempts' => (int) ($vorher['attempts'] ?? 0) + 1,
+                'error' => mb_substr($e->getMessage(), 0, 500),
+                'exception' => $e::class,
+            ];
+
+            $zeile->forceFill(['meta' => $meta])->saveQuietly();
+        } catch (Throwable $markerFehler) {
+            Log::critical('statamic-payments: the agreement_pending marker could not be written; this payment needs a manual look.', [
                 'payment_id' => $payment->getKey(),
-                'exception' => $e->getMessage(),
+                'exception' => $markerFehler,
             ]);
         }
     }

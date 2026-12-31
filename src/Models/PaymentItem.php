@@ -32,6 +32,8 @@ class PaymentItem extends Model
     /** Accepted after paying, on a follow-up offer. */
     public const KIND_UPSELL = 'upsell';
 
+    public const KIND_SHIPPING = 'shipping';
+
     protected $guarded = [];
 
     protected function casts(): array
@@ -47,6 +49,16 @@ class PaymentItem extends Model
     public function payment(): BelongsTo
     {
         return $this->belongsTo(Payment::class);
+    }
+
+    public function isShipping(): bool
+    {
+        return $this->kind === self::KIND_SHIPPING;
+    }
+
+    public function discountedTotalCent(): int
+    {
+        return $this->lineTotalCent() - (int) $this->discount_cent;
     }
 
     /** Quantity × unit price, in minor units. Never stored — see the migration. */

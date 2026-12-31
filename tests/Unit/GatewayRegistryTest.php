@@ -154,4 +154,19 @@ class GatewayRegistryTest extends TestCase
     {
         $this->assertInstanceOf(StripeGateway::class, $this->registry()->resolve('  STRIPE '));
     }
+
+    #[Test]
+    public function the_provider_is_a_setting(): void
+    {
+        $this->app->forgetInstance(PaymentGateway::class);
+
+        $this->assertInstanceOf(MollieGateway::class, app(PaymentGateway::class));
+
+        config(['statamic-payments.provider' => 'Stripe']);
+        $this->assertInstanceOf(StripeGateway::class, app(PaymentGateway::class));
+
+        config(['statamic-payments.provider' => 'strip']);
+        $this->expectExceptionMessage('unknown provider [strip]');
+        app(PaymentGateway::class);
+    }
 }

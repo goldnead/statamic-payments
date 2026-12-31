@@ -4,6 +4,7 @@ namespace Goldnead\StatamicPayments\Http\Controllers;
 
 use Goldnead\StatamicPayments\Models\Payment;
 use Goldnead\StatamicPayments\Support\FollowUp;
+use Goldnead\StatamicPayments\Support\OfferLink;
 use Goldnead\StatamicPayments\Support\PaymentDetails;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -22,8 +23,6 @@ class OfferController
     public function __invoke(Request $request, FollowUp $followUp): RedirectResponse
     {
         $data = $request->validate([
-            'payment' => ['required', 'integer'],
-            'product' => ['required', 'string', 'max:191'],
             // The order button's own checkbox. It is what makes the request
             // distinguishable from a stray POST — and, since 1.17, it is also
             // written down: see `consent_*` below.
@@ -36,11 +35,15 @@ class OfferController
             'consent_text' => ['nullable', 'string', 'max:'.PaymentDetails::CONSENT_TEXT_MAX],
         ]);
 
-        $original = Payment::find($data['payment']);
+        // Which order and which product come from the signed link, never from a
+        // form field, and only for the session that started that checkout.
+        $offer = OfferLink::resolve($request);
 
-        if (! $original) {
+        if ($offer === null) {
             return back()->withErrors(['offer' => __('statamic-payments::messages.offer_refused')]);
         }
+
+        [$original, $product] = $offer;
 
         // § 356 Abs. 6 BGB: der Haken oben ist die Zustimmung, dass die
         // Lieferung sofort beginnt und das Widerrufsrecht damit erlischt.
@@ -50,7 +53,7 @@ class OfferController
         // ist der Eingang des Formulars, nicht der Klick im Browser, weil nur
         // der eine belegbar ist. (Rechtliche Entscheidung 01.09.2026, von
         // Adrian zu prüfen. Keine Rechtsberatung.)
-        $follow = $followUp->accept($original, $data['product'], [
+        $follow = $followUp->accept($original, $product, [
             'accepted_at' => now()->toIso8601String(),
             'from' => (string) $request->headers->get('referer'),
         ], [
@@ -63,7 +66,7 @@ class OfferController
             // silently did not happen.
             Log::warning('statamic-payments: a follow-up offer could not be accepted.', [
                 'parent_payment_id' => $original->getKey(),
-                'product' => $data['product'],
+                'product' => $product,
             ]);
 
             return back()->withErrors(['offer' => __('statamic-payments::messages.offer_refused')]);

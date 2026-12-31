@@ -42,7 +42,7 @@ class WebhookManagerBridgeTest extends TestCase
     /** The handles of the automations addon for the same moments. */
     private const AUTOMATIONS_HANDLES = [
         'payments.checkout_abandoned', 'payments.checkout_blocked', 'payments.charged_back',
-        'payments.failed', 'payments.paid', 'payments.refunded',
+        'payments.failed', 'payments.paid', 'payments.stock_unavailable', 'payments.refunded',
         'payments.subscription_attempt_failed', 'payments.subscription_cancelled',
         'payments.subscription_card_expired', 'payments.subscription_card_expiring',
         'payments.subscription_changed', 'payments.subscription_ended',
@@ -91,6 +91,19 @@ class WebhookManagerBridgeTest extends TestCase
         Carbon::setTestNow();
 
         parent::tearDown();
+    }
+
+    #[Test]
+    public function unavailable_stock_is_visible_on_both_webhooks(): void
+    {
+        Event::fake([TriggerDetected::class]);
+        $payment = $this->payment();
+        $payment->forceFill(['stock_status' => 'unavailable']);
+        Events\StockUnavailableAfterPayment::dispatch($payment);
+        PaymentPaid::dispatch($payment);
+        foreach (['payments.paid', 'payments.stock_unavailable'] as $handle) {
+            $this->assertSame('unavailable', $this->detected($handle)->trigger->payload['payment']['stock_status']);
+        }
     }
 
     #[Test]
@@ -167,7 +180,7 @@ class WebhookManagerBridgeTest extends TestCase
         $this->assertSame(['id' => 1, 'handle' => 'default'], $body['brand']);
 
         $this->assertSame([
-            'id', 'provider', 'provider_id', 'status', 'product', 'amount_cent', 'currency',
+            'id', 'provider', 'provider_id', 'status', 'stock_status', 'product', 'amount_cent', 'currency',
             'discount_code', 'discount_cent', 'refunded_cent', 'email', 'name', 'country',
             'subscription_id', 'parent_payment_id', 'items', 'attribution', 'created_at',
             'paid_at', 'refunded_at', 'charged_back_at',
@@ -299,6 +312,7 @@ class WebhookManagerBridgeTest extends TestCase
 
         $events = [
             'paid' => [new PaymentPaid($payment), ['payment']],
+            'stock_unavailable' => [new Events\StockUnavailableAfterPayment($payment), ['payment']],
             'failed' => [new Events\PaymentFailed($payment), ['payment']],
             'refunded' => [new PaymentRefunded($payment, 100, false), ['payment', 'refund']],
             'charged_back' => [new Events\PaymentChargedBack($payment, 'chb_1', 1900, 'fraud'), ['payment', 'chargeback']],

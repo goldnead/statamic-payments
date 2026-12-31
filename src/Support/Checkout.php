@@ -2,6 +2,7 @@
 
 namespace Goldnead\StatamicPayments\Support;
 
+use Goldnead\StatamicPayments\Contracts\ClosesCheckout;
 use Goldnead\StatamicPayments\Contracts\FollowUpGateway;
 use Goldnead\StatamicPayments\Contracts\PaymentGateway;
 use Goldnead\StatamicPayments\Models\Payment;
@@ -57,12 +58,38 @@ class Checkout
      *                                                        Strecke an *diese* Zahlung heften will: `meta`, `country`. Siehe
      *                                                        {@see PaymentDetails}. Steht in derselben Transaktion wie die Zahlung
      *                                                        selbst und damit fest, bevor der Anbieter etwas davon weiß.
+     * @param  string|null  $cancelUrl  Where a buyer lands who turns back at the
+     *                                  provider without paying, usually the page the order button is on. Null
+     *                                  sends them to the return URL. An address off this site is ignored.
+     * @param  iterable<Payment>  $replaces  What this buyer started earlier for
+     *                                       the same cart and has not paid. It is closed (see {@see self::close()})
+     *                                       before a new payment starts. One that turns out to be paid refuses the
+     *                                       start, so nobody pays twice. A repeated order the provider keeps open
+     *                                       leads back to its checkout.
      *
      * @throws \InvalidArgumentException wenn $details etwas enthält, das dem Paket gehört
+     * @throws ProviderUnavailable when the provider could not be asked about `$replaces`
      */
-    public function start(string|array $products, array $buyer = [], ?string $returnUrl = null, ?Discount $discount = null, array|PaymentDetails $details = []): ?CheckoutResult
+    public function start(string|array $products, array $buyer = [], ?string $returnUrl = null, ?Discount $discount = null, array|PaymentDetails $details = [], ?Shipping $shipping = null, ?string $cancelUrl = null, iterable $replaces = []): ?CheckoutResult
+    {
+        return $this->begin($products, $buyer, $returnUrl, $discount, $details, $shipping, cancelUrl: $cancelUrl, replaces: $replaces);
+    }
+
+    /** @param  iterable<Payment>  $replaces */
+    private function begin(string|array $products, array $buyer, ?string $returnUrl, ?Discount $discount, array|PaymentDetails $details, ?Shipping $shipping, ?Payment $original = null, ?string $cancelUrl = null, iterable $replaces = []): ?CheckoutResult
     {
         $this->refusal = null;
+        $cancelUrl = $cancelUrl === null || trim($cancelUrl) === '' || $this->pointsAwayFromHere($cancelUrl)
+            ? null
+            : url(trim($cancelUrl));
+
+        if ($shipping?->requiresAddress === false) {
+            if (is_array($details)) {
+                unset($details['shipping_address']);
+            } else {
+                $details = $details->withoutShipping();
+            }
+        }
 
         // Vor allem anderen, damit ein Aufrufer-Fehler folgenlos bleibt: hier
         // ist noch keine Zeile angelegt und kein Anbieter gerufen.
@@ -74,13 +101,31 @@ class Checkout
             return null;
         }
 
-        // Die Länderregel eines Angebots, ein zweites Mal (statamic-offers O3).
-        // Die Kasse des Angebots prüft sie schon; hier steht sie noch einmal,
-        // weil nicht jede Kasse die des Angebots ist.
-        if (! self::soldIn(array_map(fn (array $l) => (string) $l['handle'], $lines), $buyer['country'] ?? null)) {
-            $this->refusal = CheckoutGuard::message('country');
+        foreach ($lines as $line) {
+            if ($line['requires_shipping'] && $shipping === null) {
+                $this->refusal = CheckoutGuard::message('shipping');
+
+                return null;
+            }
+        }
+
+        if ($shipping?->requiresAddress && $details->shipping() === null) {
+            $this->refusal = CheckoutGuard::message('shipping_address');
 
             return null;
+        }
+
+        foreach ($lines as $line) {
+            $country = $buyer['country'] ?? null;
+            if ($line['requires_shipping']) {
+                $country = $details->shipping()['country'] ?? $country;
+            }
+
+            if (! self::soldIn([(string) $line['handle']], $country)) {
+                $this->refusal = CheckoutGuard::message('country');
+
+                return null;
+            }
         }
 
         // The door (P7): block list, rate limit, captcha. Before the row and
@@ -94,32 +139,76 @@ class Checkout
         }
 
         $primary = $lines[0];
-        $gross = array_sum(array_map(fn (array $l) => $l['amount_cent'] * $l['quantity'], $lines));
+        $gross = 0;
+        foreach ($lines as $line) {
+            // Even the largest storable discount cannot rescue a larger basket.
+            if ($line['amount_cent'] > Shipping::MAX_CENT
+                || 2 * Shipping::MAX_CENT - $gross < $line['amount_cent'] * $line['quantity']) {
+                throw new \InvalidArgumentException('statamic-payments: Order exceeds storage limits.');
+            }
+            $gross += $line['amount_cent'] * $line['quantity'];
+        }
 
         // Clamped here rather than trusted, even though a Discount is always
         // built by server-side code. A discount bigger than the basket would
         // otherwise become a negative amount, which providers reject with an
         // error the buyer sees and nobody can explain.
-        //
-        // Gemessen an dem, was ein Gutschein mindern darf: eine
-        // Einrichtungsgebühr (`setup_fee`) gehört nicht dazu, siehe
-        // {@see DiscountSplit}. Sonst stünde auf der Zahlung ein Rabatt, den
-        // keine Zeile trägt.
-        $discountable = array_sum(array_map(
-            fn (array $l) => ($l['setup_fee'] ?? false) === true ? 0 : $l['amount_cent'] * $l['quantity'],
-            $lines,
-        ));
+        $discountable = $discount?->trial ? $primary['amount_cent'] : array_sum(array_map(DiscountSplit::eligibleValue(...), $lines));
         $off = $discount?->against($discountable) ?? 0;
-        $total = $gross - $off;
+        // Split the discount over merchandise only, then add delivery once.
+        $total = $gross - $off + ($shipping->amountCent ?? 0);
+
+        if ($total > Shipping::MAX_CENT || $off > Shipping::MAX_CENT) {
+            throw new \InvalidArgumentException('statamic-payments: Order exceeds storage limits.');
+        }
+
+        if ($this->gateway->provider() === 'stripe' && $total > 99_999_999) {
+            throw new \InvalidArgumentException('statamic-payments: Order exceeds Stripe payment limit.');
+        }
+
+        // Bind the quote to the same resolved lines that will be charged.
+        $basket = null;
+        if ($shipping !== null) {
+            $basket = hash('sha256', json_encode([$off, array_map(fn (array $line) => [
+                $line['handle'], $line['quantity'], $line['amount_cent'], $line['currency'],
+                $line['type'] ?? null, $line['setup_fee'] ?? false, $line['physical_handles'], $line['price_bound'],
+            ], $lines)], JSON_THROW_ON_ERROR));
+
+            if ($original !== null) {
+                $quote = $original->items->firstWhere('kind', PaymentItem::KIND_SHIPPING);
+                if (($quote->meta['basket'] ?? null) !== $basket) {
+                    $this->refusal = CheckoutGuard::message('shipping_changed');
+
+                    return null;
+                }
+
+                if (($existing = $this->openResumeOf($original))
+                    && (! Stock::required($lines) || $existing->payment->stock_status === 'held')
+                    && ($existing->payment->items->firstWhere('kind', PaymentItem::KIND_SHIPPING)?->meta['basket'] ?? null) === $basket) {
+                    return $existing;
+                }
+            }
+        }
 
         $currency = $primary['currency'];
+
+        $keyFor = function (?string $cancelUrl) use ($lines, $buyer, $total, $discount, $returnUrl, $details, $shipping, $basket): ?string {
+            $key = $this->checkoutKey($lines, $buyer, $total, $discount, $returnUrl, $details, $cancelUrl);
+
+            // Different methods can have the same price.
+            return $key === null || $shipping === null ? $key : hash('sha256', $key.$basket.json_encode($shipping, JSON_THROW_ON_ERROR));
+        };
+
+        // What was ordered, whatever page the button was on. It stays on the
+        // row, while `checkout_key` is let go once the checkout is minutes old.
+        $orderKey = $keyFor(null);
 
         // Created before the provider is called, with the id filled in after.
         // The other order — provider first, row second — loses the payment
         // entirely if the process dies in between, and the buyer has by then
         // been charged.
-        $build = fn (?string $checkoutKey): Payment => DB::transaction(function () use ($checkoutKey, $lines, $primary, $total, $off, $discount, $currency, $buyer, $details): Payment {
-            $payment = Payment::create($details->onto([
+        $build = fn (?string $checkoutKey): Payment => DB::transaction(function () use ($checkoutKey, $orderKey, $lines, $primary, $total, $off, $discount, $currency, $buyer, $details, $shipping, $basket, $original): Payment {
+            $columns = $details->onto([
                 'checkout_key' => $checkoutKey,
                 'provider' => $this->gateway->provider(),
                 'provider_id' => Payment::PLACEHOLDER_PROVIDER_PREFIX.Str::uuid(),
@@ -128,7 +217,7 @@ class Checkout
                 // shows, and reading it should not mean joining a table.
                 'product' => $primary['handle'],
                 'amount_cent' => $total,
-                'discount_code' => $discount?->code,
+                'discount_code' => $off > 0 ? $discount->code : null,
                 'discount_cent' => $off ?: null,
                 'currency' => $currency,
                 // Not `open`: until the provider has answered, this is not a
@@ -146,13 +235,19 @@ class Checkout
                 // Was der Aufrufer mitgibt, kommt hier dazu und überschreibt
                 // nichts von dem, was darüber steht. Das Land des Käufers hat
                 // also weiter genau eine Quelle: das Formular, über `$buyer`.
-            ]));
+            ]);
+
+            if ($orderKey !== null) {
+                $columns['meta'] = ['order_fingerprint' => $orderKey] + (array) ($columns['meta'] ?? []);
+            }
+
+            $payment = Payment::create($columns);
 
             // Der Rabatt, aufgeteilt. Ein Betrag auf der Zahlung reicht nicht:
             // liegen die Zeilen auf verschiedenen Steuersaetzen, ist aus einer
             // Zahl nicht ableitbar, welcher Teil auf welchen Satz faellt, und
             // die Rechnung wird unbestimmt statt erkennbar falsch.
-            $anteile = DiscountSplit::across($lines, $off);
+            $anteile = $discount?->trial ? [$off] : DiscountSplit::across($lines, $off);
 
             foreach ($lines as $index => $line) {
                 PaymentItem::create([
@@ -181,11 +276,29 @@ class Checkout
                     // Preis. Ein Angebot mit Stückzahl löst nach dem letzten
                     // bezahlten Stück im Katalog nicht mehr auf; der Webhook
                     // dieser Zahlung kommt danach. Siehe EntitlementsBridge.
-                    'meta' => array_key_exists('grants', $line) && $line['grants'] !== null
-                        ? ['grants' => $line['grants']]
-                        : null,
+                    'meta' => array_filter([
+                        'trial' => $index === 0 && $discount?->trial ? true : null,
+                        'price_bound' => ($line['price_bound'] ?? false) === true ? true : null,
+                        'digital' => ($line['digital'] ?? false) === true,
+                        'grants' => $line['grants'] ?? null,
+                    ], static fn ($value) => $value !== null),
                 ]);
             }
+
+            if ($shipping !== null) {
+                PaymentItem::create([
+                    'payment_id' => $payment->id,
+                    'product' => $shipping->product(),
+                    'name' => $shipping->label,
+                    'amount_cent' => $shipping->amountCent,
+                    'quantity' => 1,
+                    'discount_cent' => 0,
+                    'kind' => PaymentItem::KIND_SHIPPING,
+                    'meta' => ['method' => $shipping->method, 'requires_address' => $shipping->requiresAddress, 'basket' => $basket],
+                ]);
+            }
+
+            Stock::hold($payment, $lines, $original);
 
             return $payment;
         });
@@ -194,20 +307,84 @@ class Checkout
         // in der Datenbank: von zwei gleichzeitigen Anfragen legt genau eine die
         // Zeile an, die andere findet sie. Ein eindeutiger Index statt einer
         // Sperre, weil `lockForUpdate()` unter SQLite nichts tut.
-        $checkoutKey = $this->checkoutKey($lines, $buyer, $total, $discount, $returnUrl, $details);
-        $payment = $checkoutKey !== null ? $this->liveCheckout($checkoutKey) : null;
+        $checkoutKey = $keyFor($cancelUrl);
+
+        // Address and basket can be guessed. Without the session, two browsers
+        // naming the same ones would share a payment, and with it the follow-up
+        // offers on its card (OfferLink). Not part of `$orderKey`: a login gives
+        // the session a new id, and the same cart must still find its payment.
+        if ($checkoutKey !== null && request()->hasSession()) {
+            $checkoutKey = hash('sha256', $checkoutKey.request()->session()->getId());
+        }
+
+        $payment = $checkoutKey !== null ? $this->reusableCheckout($checkoutKey, Stock::required($lines)) : null;
         $reused = $payment !== null;
+
+        // One order, one payment: what this buyer left open ends before a new
+        // one starts. Behind the door, so a refused attempt ends nothing.
+        $kept = false;
+        $fromCart = false;
+        foreach ($reused ? [] : $replaces as $earlier) {
+            // Never answered by the provider, so nobody has an address to pay
+            // at. A request it refuses would be refused again: ask anew.
+            if ($earlier->status === Payment::STATUS_INITIATED && $this->checkoutUrlOf($earlier) === null
+                && $earlier->created_at?->lt(Carbon::now()->subMinutes(self::REUSE_MINUTES))
+                && app(Fulfilment::class)->expireUnanswered($earlier)) {
+                continue;
+            }
+
+            if ($this->close($earlier)) {
+                continue;
+            }
+
+            // Stripe closes whatever can still be paid. What it keeps open was
+            // submitted and is settling, a direct debit for example. That takes
+            // days, so only the goods count here: a new spelling of the name or
+            // a reservation that ran out does not make it another order.
+            $settling = $earlier->status === Payment::STATUS_OPEN && $earlier->provider === 'stripe'
+                && self::sameGoods($earlier, $lines);
+
+            if ($settling || $earlier->isPaid()) {
+                $this->refusal = CheckoutGuard::message($settling ? 'still_open' : 'already_paid');
+
+                return null;
+            }
+
+            $kept = true;
+
+            // Still payable, or the provider's answer got lost a moment ago: the
+            // same order goes back there instead of becoming a second payment.
+            if ($orderKey !== null && ($earlier->meta['order_fingerprint'] ?? null) === $orderKey
+                && (! Stock::required($lines) || $earlier->stock_status === 'held')) {
+                $payment = $earlier;
+                $reused = $fromCart = true;
+            }
+        }
 
         if ($payment === null) {
             try {
-                $payment = $build($checkoutKey);
-            } catch (UniqueConstraintViolationException $e) {
-                // Die andere Anfrage war schneller. Ihre Zeile ist die Zahlung;
-                // ist sie inzwischen keine mehr, entsteht eine eigene ohne Schluessel.
-                $payment = $this->liveCheckout((string) $checkoutKey);
-                $reused = $payment !== null;
-                $payment ??= $build(null);
+                try {
+                    $payment = $build($checkoutKey);
+                } catch (UniqueConstraintViolationException $e) {
+                    // Die andere Anfrage war schneller. Ihre Zeile ist die Zahlung;
+                    // ist sie inzwischen keine mehr, entsteht eine eigene ohne Schluessel.
+                    $payment = $this->reusableCheckout((string) $checkoutKey, Stock::required($lines));
+                    $reused = $payment !== null;
+                    $payment ??= $build(null);
+                }
+            } catch (InsufficientStock) {
+                $this->refusal = CheckoutGuard::message($kept ? 'still_open' : 'stock');
+
+                return null;
             }
+        }
+
+        // Diese Sitzung hat diese Kasse begonnen. Auch eine ueber den Schluessel
+        // wiedergefundene Zahlung: er enthaelt die Sitzung. Was der Aufrufer in
+        // `$replaces` nennt, belegt das nicht; war es dieser Browser, steht die
+        // Zahlung schon in seiner Sitzung.
+        if (! $fromCart) {
+            OfferLink::remember($payment);
         }
 
         // Die erste Anfrage ist noch beim Anbieter. Kurz auf ihre Adresse
@@ -250,6 +427,24 @@ class Checkout
             ],
         ];
 
+        if ($cancelUrl !== null) {
+            $payload['cancelUrl'] = $cancelUrl;
+        }
+
+        if ($address = $details->shipping()) {
+            [$first, $last] = array_pad(explode(' ', $address['name'] ?? '', 2), 2, null);
+            $payload['shippingAddress'] = array_filter([
+                'givenName' => $first ?: null,
+                'familyName' => $last,
+                'organizationName' => $address['company'] ?? null,
+                'streetAndNumber' => $address['line1'],
+                'streetAdditional' => $address['line2'] ?? null,
+                'postalCode' => $address['postal_code'],
+                'city' => $address['city'],
+                'country' => $address['country'],
+            ], 'is_string');
+        }
+
         if ($webhook = $this->webhookUrl()) {
             $payload['webhookUrl'] = $webhook;
         }
@@ -271,7 +466,6 @@ class Checkout
         if (PaymentMethods::canHoldMandate($methods) && ($reference = $this->rememberBuyer($buyer))) {
             $payload['customerId'] = $reference;
             $payload['sequenceType'] = 'first';
-            $payment->forceFill(['customer_reference' => $reference])->save();
 
             // **Von den konfigurierten bleiben nur die, die ein Mandat
             // hinterlassen.** `canHoldMandate()` oben fragt „ist wenigstens
@@ -299,29 +493,93 @@ class Checkout
         // auch wenn die Antwort auf dem Rueckweg verloren ging und neu gefragt wird.
         $payload['idempotencyKey'] = hash('sha256', 'statamic-payments|checkout|'.$payment->getKey());
 
+        if ($this->gateway->provider() === 'stripe') {
+            $payload = $this->freeze($payment, $payload);
+
+            if ($payload === null) {
+                return new CheckoutResult($payment, (string) $this->checkoutUrlOf($payment));
+            }
+        }
+
+        if (isset($payload['customerId'])) {
+            $payment->forceFill(['customer_reference' => $payload['customerId']])->save();
+        }
+
         try {
             $session = $this->gateway->createPayment($payload);
         } catch (Throwable $e) {
             // Eine wiederverwendete Zeile, deren erste Anfrage inzwischen fertig
             // ist (der Anbieter kann die doppelte Kennung mit 409 abweisen):
             // deren Adresse ist die Antwort, kein Fehler.
-            if ($reused && is_string($url = $this->checkoutUrlOf($payment->fresh() ?? $payment))) {
-                return new CheckoutResult($payment->fresh() ?? $payment, $url);
+            if ($reused && is_string($url = $this->checkoutUrlOf($payment = $this->awaitCheckout($payment)))) {
+                return new CheckoutResult($payment, $url);
             }
 
             throw $e;
         }
 
-        $meta = is_array($payment->meta) ? $payment->meta : [];
-        $meta['checkout_url'] = $session->checkoutUrl;
+        // A webhook may already have recovered and fulfilled this payment.
+        $payment = DB::transaction(function () use ($payment, $session) {
+            $current = Payment::query()->lockForUpdate()->findOrFail($payment->getKey());
+            $current->forceFill([
+                'provider_id' => $session->providerId,
+                'status' => $current->status === Payment::STATUS_INITIATED ? Payment::STATUS_OPEN : $current->status,
+                'meta' => ['checkout_url' => $session->checkoutUrl] + Arr::except((array) $current->meta, 'provider_request'),
+            ])->save();
 
-        $payment->forceFill([
-            'provider_id' => $session->providerId,
-            'status' => Payment::STATUS_OPEN,
-            'meta' => $meta,
-        ])->save();
+            return $current;
+        });
 
-        return new CheckoutResult($payment->fresh() ?? $payment, $session->checkoutUrl);
+        return new CheckoutResult($payment, $session->checkoutUrl);
+    }
+
+    /**
+     * The first request for this payment, whoever asks again.
+     *
+     * Mollie answers a repeated key with the first payment, whatever else the
+     * request says. Stripe refuses a key whose request changed, and a second
+     * attempt has a new customer and a newly signed return URL. Under a new key
+     * it would open a second checkout, and a buyer with both could pay twice.
+     * So the first request stays on the row until Stripe has answered it.
+     *
+     * Stored as text: MySQL reorders the keys of a JSON object, and Stripe's
+     * key is made from the request as sent.
+     *
+     * @param  array<string, mixed>  $payload
+     * @return array<string, mixed>|null null when the checkout is open by now;
+     *                                   its URL is on `$payment` then
+     */
+    private function freeze(Payment $payment, array $payload): ?array
+    {
+        // Two readers on SQLite, which has no row lock, cannot both write: one
+        // fails as locked and runs again. Hence the attempts.
+        return DB::transaction(function () use ($payment, $payload): ?array {
+            $current = Payment::query()->lockForUpdate()->findOrFail($payment->getKey());
+            $meta = (array) $current->meta;
+
+            // Answered since we last looked, and the frozen request is gone
+            // with the answer. Freezing ours now would open a second checkout.
+            if ($this->checkoutUrlOf($current) !== null) {
+                $payment->setRawAttributes($current->getAttributes(), true);
+
+                return null;
+            }
+
+            if (! isset($meta['provider_request'])) {
+                // The gateway would fill in a name in the language of whoever asks.
+                $payload['description'] = trim($payload['description']) ?: __('statamic-payments::messages.order');
+                // Kept with the request, so it need not be derived from the row.
+                // Payment numbers come back (a new database on the same Stripe
+                // account), and Stripe would hand out the old, paid checkout.
+                $payload['idempotencyKey'] = Str::random(40);
+                $meta['provider_request'] = json_encode($payload, JSON_THROW_ON_ERROR);
+                $current->forceFill(['meta' => $meta])->save();
+            }
+
+            $payment->setRawAttributes($current->getAttributes(), true);
+
+            return json_decode($meta['provider_request'], true, flags: JSON_THROW_ON_ERROR);
+        }, 3);
     }
 
     /** How long an open checkout answers a repeated start with itself. */
@@ -335,7 +593,7 @@ class Checkout
      *
      * @param  list<array<string, mixed>>  $lines
      */
-    protected function checkoutKey(array $lines, array $buyer, int $total, ?Discount $discount, ?string $returnUrl, PaymentDetails $details): ?string
+    protected function checkoutKey(array $lines, array $buyer, int $total, ?Discount $discount, ?string $returnUrl, PaymentDetails $details, ?string $cancelUrl = null): ?string
     {
         $email = mb_strtolower(trim((string) ($buyer['email'] ?? '')));
 
@@ -346,10 +604,16 @@ class Checkout
         return hash('sha256', json_encode([
             $this->gateway->provider(),
             $email,
-            array_map(fn (array $l) => [(string) $l['handle'], (int) $l['quantity'], (int) $l['amount_cent']], $lines),
+            array_map(fn (array $line) => [
+                (string) $line['handle'], (int) $line['quantity'], (int) $line['amount_cent'],
+                ...($line['physical_handles'] ? [$line['physical_handles']] : []),
+                ...(($line['price_bound'] ?? false) === true ? [true] : []),
+            ], $lines),
             $discount?->code,
+            ...($discount?->trial ? ['trial'] : []),
             $total,
             $returnUrl,
+            ...($cancelUrl !== null ? ['cancel' => $cancelUrl] : []),
             // What the hosted checkout offers is part of what is being bought.
             PaymentMethods::configured(),
             // Frozen on the row at creation: a corrected country or name is a
@@ -360,6 +624,33 @@ class Checkout
             Brands::stampId(),
             Arr::except($details->onto([]), ['consent_at']),
         ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: $email);
+    }
+
+    /**
+     * Whether an earlier payment was for the same goods, in the same number.
+     *
+     * @param  list<array<string, mixed>>  $lines
+     */
+    private static function sameGoods(Payment $earlier, array $lines): bool
+    {
+        $goods = fn ($rows, string $handle): array => collect($rows)
+            ->groupBy($handle)->map(fn ($same): int => (int) $same->sum('quantity'))->sortKeys()->all();
+
+        return $goods($earlier->items->reject(fn (PaymentItem $item): bool => $item->isShipping()), 'product')
+            === $goods($lines, 'handle');
+    }
+
+    private function reusableCheckout(string $checkoutKey, bool $requiresHold): ?Payment
+    {
+        $existing = $this->liveCheckout($checkoutKey);
+
+        if ($requiresHold && $existing !== null && $existing->stock_status !== 'held') {
+            Payment::query()->whereKey($existing->getKey())->where('checkout_key', $checkoutKey)->update(['checkout_key' => null]);
+
+            return null;
+        }
+
+        return $existing;
     }
 
     /**
@@ -460,6 +751,36 @@ class Checkout
     }
 
     /**
+     * End an open checkout its buyer came back from, and free what it reserved.
+     *
+     * The provider decides, not the caller: it is asked to close the checkout
+     * and then asked what became of it. A buyer who paid in the other tab gets
+     * the order fulfilled here instead of a second payment.
+     *
+     * True when nobody can pay this any more. False when it was paid, or when
+     * the provider does not close it (Mollie only cancels some methods). Then
+     * the stock stays reserved.
+     *
+     * @throws ProviderUnavailable when the provider could not be asked
+     */
+    public function close(Payment $payment): bool
+    {
+        if ($payment->status === Payment::STATUS_OPEN && ! Payment::isPlaceholderProviderId($payment->provider_id)) {
+            $gateway = app(Gateways::class)->for($payment);
+
+            if ($gateway instanceof ClosesCheckout) {
+                $gateway->closeCheckout((string) $payment->provider_id);
+            }
+
+            // Asked either way: what nobody can close may have lapsed by itself.
+            app()->makeWith(Fulfilment::class, ['gateway' => $gateway])->handle((string) $payment->provider_id);
+            $payment->refresh();
+        }
+
+        return in_array($payment->status, [Payment::STATUS_FAILED, Payment::STATUS_EXPIRED, Payment::STATUS_CANCELED], true);
+    }
+
+    /**
      * How long a checkout started from a reminder is reused before a fresh one
      * is created. Mollie's hosted page for cards expires in about that time.
      */
@@ -492,16 +813,29 @@ class Checkout
      */
     public function resume(Payment $original, ?string $consentText = null, ?string $returnUrl = null): ?CheckoutResult
     {
+        $this->refusal = null;
+
         if ($original->isPaid() || $original->isFulfilled() || $original->items->isEmpty()) {
             return null;
         }
 
-        if ($existing = $this->openResumeOf($original)) {
+        $intent = $original->meta['subscription_intent'] ?? null;
+        if ($intent !== null) {
+            $subscriptions = app(Subscriptions::class);
+            $plan = $subscriptions->planFor($original->product);
+            if (! $subscriptions->canStart() || ! $plan || ($intent['product'] ?? null) !== $original->product
+                || Arr::only($plan, ['interval', 'times', 'trial_days']) != Arr::except((array) $intent, ['product'])) {
+                return null;
+            }
+        }
+
+        if (! $original->items->contains('kind', PaymentItem::KIND_SHIPPING) && ($existing = $this->openResumeOf($original))) {
             return $existing;
         }
 
         $products = [];
         $offers = [];
+        $shipping = null;
 
         // Das Hauptprodukt zuerst: `lines()` macht aus der ersten Position das,
         // was der Käufer kam zu kaufen, und die Relation sortiert von sich aus
@@ -510,6 +844,15 @@ class Checkout
         $items = $original->items->sortBy(fn (PaymentItem $item) => [$item->kind === PaymentItem::KIND_PRIMARY ? 0 : 1, $item->id]);
 
         foreach ($items as $item) {
+            if ($item->isShipping()) {
+                $shipping = new Shipping(
+                    $item->meta['method'], $item->name, $item->amount_cent,
+                    $item->meta['requires_address'] ?? true,
+                );
+
+                continue;
+            }
+
             $products[$item->product] = ($products[$item->product] ?? 0) + max(1, (int) $item->quantity);
 
             if (is_string($item->getAttribute('offer')) && $item->getAttribute('offer') !== '') {
@@ -527,6 +870,7 @@ class Checkout
 
         $details = array_filter([
             'meta' => $meta,
+            'shipping_address' => $original->meta['shipping_address'] ?? null,
             'country' => $original->country_source !== 'checkout' ? $original->country : null,
             'country_source' => $original->country_source !== 'checkout' && $original->country !== null ? $original->country_source : null,
             'utm_source' => $original->utm_source,
@@ -546,15 +890,23 @@ class Checkout
         }
 
         $discount = $original->discount_code !== null && (int) $original->discount_cent > 0
-            ? new Discount($original->discount_code, (int) $original->discount_cent)
+            ? new Discount($original->discount_code, (int) $original->discount_cent,
+                trial: $original->items->firstWhere('kind', PaymentItem::KIND_PRIMARY)?->meta['trial'] ?? false)
             : null;
 
-        $result = $this->start(
+        $own = ['resumed_from' => (int) $original->getKey()];
+        if ($intent !== null) {
+            $own['subscription_intent'] = $intent;
+        }
+
+        $result = $this->begin(
             $products,
             $buyer,
             $returnUrl,
             $discount,
-            PaymentDetails::from($details)->withSubjectOf($original)->plus(['resumed_from' => (int) $original->getKey()]),
+            PaymentDetails::from($details)->withSubjectOf($original)->plus($own),
+            $shipping,
+            $original,
         );
 
         if ($result === null) {
@@ -590,7 +942,9 @@ class Checkout
 
         $url = is_array($existing?->meta) ? ($existing->meta['resume_checkout_url'] ?? null) : null;
 
-        if ($existing === null || ! is_string($url) || $url === '') {
+        if ($existing === null
+            || ($original->meta['subscription_intent'] ?? null) !== ($existing->meta['subscription_intent'] ?? null)
+            || ! is_string($url) || $url === '') {
             return null;
         }
 
@@ -681,6 +1035,11 @@ class Checkout
             return ! str_starts_with($url, '/') ? true : false;
         }
 
+        // `javascript://this-host/` carries our host and is still no page.
+        if (! preg_match('~^https?://~i', $url)) {
+            return true;
+        }
+
         $host = parse_url($url, PHP_URL_HOST);
 
         if (! is_string($host) || $host === '') {
@@ -728,7 +1087,7 @@ class Checkout
             $max = $min;
         }
 
-        return $quantity >= $min && $quantity <= $max;
+        return $quantity >= $min && $quantity <= min($max, 65_535);
     }
 
     /**
@@ -923,7 +1282,13 @@ class Checkout
                 return [];
             }
 
-            $lines[] = $product + ['quantity' => $quantity];
+            $physical = $this->catalogue->physicalHandles($product);
+            $lines[] = [
+                'quantity' => $quantity,
+                'requires_shipping' => $physical !== [],
+                'physical_handles' => $physical,
+                'price_bound' => $this->catalogue->priceBound($product),
+            ] + $product;
         }
 
         // One currency per payment. A provider is handed a single amount and a

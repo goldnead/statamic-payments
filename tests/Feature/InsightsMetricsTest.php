@@ -645,6 +645,53 @@ class InsightsMetricsTest extends TestCase
         $this->assertSame(7.5, (new RefundRate)->value($frage), 'and so is the rate');
     }
 
+    /** `meta.sold_by`: the money went to somebody else's account and was never this site's. */
+    #[Test]
+    public function what_somebody_else_sold_is_not_this_sites_revenue(): void
+    {
+        $this->fixture();
+        $rows = fn () => array_sum(array_column((new RevenueGross)->breakdown($this->metricQuery(), 'product', 10), 'value'));
+        $before = $rows();
+
+        $choir = $this->payment([
+            'provider' => 'mollie-connect',
+            'amount_cent' => 5000,
+            'meta' => ['sold_by' => 'Chor Klangfarben'],
+            'paid_at' => '2026-08-16 10:00:00',
+            'refunded_cent' => 1000,
+            'refunded_at' => '2026-08-17 10:00:00',
+        ]);
+        $this->item($choir, 'ticket', 'Karte', 5000);
+
+        $frage = $this->metricQuery();
+
+        $this->assertSame(6700, (new RevenueGross)->value($frage));
+        $this->assertSame(500, (new Refunded)->value($frage));
+        $this->assertSame(3, (new Orders)->value($frage));
+        $this->assertSame($before, $rows(), 'nor in the split by product, which has a query of its own');
+    }
+
+    /** `statamic-storefront` measures shipping this way. Both tables have a `meta`. */
+    #[Test]
+    public function a_metric_can_join_the_items_of_a_payment(): void
+    {
+        $this->fixture();
+        $joined = new class extends RevenueGross
+        {
+            /** @return list<int> */
+            public function counts(MetricQuery $query): array
+            {
+                return array_map(
+                    fn ($rows) => $rows->join('payment_items', 'payment_items.payment_id', '=', 'payments.id')->distinct()->count('payments.id'),
+                    [$this->paidInPeriod($query), $this->refundedInPeriod($query)],
+                );
+            }
+        };
+
+        // Two of the three sales have items, and the refunded one is among them.
+        $this->assertSame([2, 1], $joined->counts($this->metricQuery()));
+    }
+
     // -- Over time ----------------------------------------------------------
 
     /**

@@ -22,6 +22,7 @@ final class Discount
         public readonly string $code,
         public readonly int $amountCent,
         public readonly ?string $label = null,
+        public readonly bool $trial = false,
     ) {}
 
     /** What is actually taken off a given total. */

@@ -7,6 +7,7 @@ use Goldnead\StatamicPayments\Models\Payment;
 use Goldnead\StatamicPayments\Support\Catalogue;
 use Goldnead\StatamicPayments\Support\CheckoutGuard;
 use Goldnead\StatamicPayments\Support\FollowUp;
+use Goldnead\StatamicPayments\Support\OfferLink;
 use Goldnead\StatamicPayments\Support\ThanksLink;
 use Statamic\Tags\Tags;
 
@@ -45,7 +46,9 @@ class Payments extends Tags
 
         $followUp = app(FollowUp::class);
 
-        if (! $payment || ! $product || ! $followUp->eligible($payment)) {
+        // The payment number in the template usually comes from the address bar.
+        // Only the session that started that checkout gets a link to charge it.
+        if (! $payment || ! $product || ! OfferLink::ownedBy(request(), $payment) || ! $followUp->eligible($payment)) {
             return $this->parseNoResults();
         }
 
@@ -62,7 +65,7 @@ class Payments extends Tags
             'amount' => number_format($product['amount_cent'] / 100, 2, ',', '.'),
             'amount_cent' => $product['amount_cent'],
             'currency' => $product['currency'],
-            'action' => route('statamic-payments.offer.accept'),
+            'action' => OfferLink::to($payment, $product['handle']),
         ]);
     }
 

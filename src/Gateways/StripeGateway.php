@@ -2,9 +2,12 @@
 
 namespace Goldnead\StatamicPayments\Gateways;
 
+use Goldnead\StatamicPayments\Contracts\ClosesCheckout;
 use Goldnead\StatamicPayments\Contracts\ListsSubscriptions;
 use Goldnead\StatamicPayments\Contracts\PausesSubscriptions;
 use Goldnead\StatamicPayments\Contracts\ReadsCardExpiry;
+use Goldnead\StatamicPayments\Contracts\RefundGateway;
+use Goldnead\StatamicPayments\Contracts\RefundHistory;
 use Goldnead\StatamicPayments\Contracts\SubscriptionGateway;
 use Goldnead\StatamicPayments\Contracts\UpdatesSubscriptions;
 use Goldnead\StatamicPayments\Models\Payment;
@@ -12,6 +15,8 @@ use Goldnead\StatamicPayments\Models\Subscription;
 use Goldnead\StatamicPayments\Support\CheckoutSession;
 use Goldnead\StatamicPayments\Support\Money;
 use Goldnead\StatamicPayments\Support\ProviderUnavailable;
+use Goldnead\StatamicPayments\Support\RefundRejected;
+use Goldnead\StatamicPayments\Support\RejectedKey;
 use Goldnead\StatamicPayments\Support\RemotePayment;
 use Goldnead\StatamicPayments\Support\RemoteSubscription;
 use Illuminate\Http\Client\ConnectionException;
@@ -49,7 +54,7 @@ use RuntimeException;
  * **Which payment methods appear is the Stripe account's business**, exactly as
  * it is Mollie's. No method picker, no wallet buttons, nothing set here.
  */
-class StripeGateway implements ListsSubscriptions, PausesSubscriptions, ReadsCardExpiry, SubscriptionGateway, UpdatesSubscriptions
+class StripeGateway implements ClosesCheckout, ListsSubscriptions, PausesSubscriptions, ReadsCardExpiry, RefundGateway, RefundHistory, SubscriptionGateway, UpdatesSubscriptions
 {
     /**
      * Pinned, so Stripe changing its default shape is a decision and not a Tuesday.
@@ -107,7 +112,7 @@ class StripeGateway implements ListsSubscriptions, PausesSubscriptions, ReadsCar
         $form = [
             'mode' => 'payment',
             'success_url' => (string) ($payload['redirectUrl'] ?? ''),
-            'cancel_url' => (string) ($payload['redirectUrl'] ?? ''),
+            'cancel_url' => (string) ($payload['cancelUrl'] ?? $payload['redirectUrl'] ?? ''),
             'line_items' => [[
                 'quantity' => 1,
                 'price_data' => [
@@ -124,16 +129,43 @@ class StripeGateway implements ListsSubscriptions, PausesSubscriptions, ReadsCar
 
         if (is_string($payload['customerId'] ?? null) && $payload['customerId'] !== '') {
             $form['customer'] = $payload['customerId'];
+        } elseif (filter_var($email = $payload['metadata']['email'] ?? null, FILTER_VALIDATE_EMAIL)) {
+            // Typed once at our checkout already. Validated, because Stripe
+            // refuses the whole session over an address it does not like.
+            $form['customer_email'] = $email;
+        }
+
+        if (is_array($shipping = $payload['shippingAddress'] ?? null)) {
+            $form['payment_intent_data']['shipping'] = [
+                'name' => implode(', ', array_filter([
+                    $shipping['organizationName'] ?? null,
+                    trim(($shipping['givenName'] ?? '').' '.($shipping['familyName'] ?? '')),
+                ])),
+                'address' => array_filter([
+                    'line1' => $shipping['streetAndNumber'],
+                    'line2' => $shipping['streetAdditional'] ?? null,
+                    'postal_code' => $shipping['postalCode'],
+                    'city' => $shipping['city'],
+                    'country' => $shipping['country'],
+                ], 'is_string'),
+            ];
         }
 
         // The mandate, in Stripe's vocabulary. `sequenceType: first` is what
         // this package says when the buyer agreed to be charged again; Stripe
         // calls it keeping the payment method for later use off-session.
         if (($payload['sequenceType'] ?? null) === 'first') {
-            $form['payment_intent_data'] = ['setup_future_usage' => 'off_session'];
+            $form['payment_intent_data']['setup_future_usage'] = 'off_session';
         }
 
-        $session = $this->post('/v1/checkout/sessions', $form);
+        // The same request gets the same session back. The form is part of the
+        // key because Stripe answers 400 when a key returns with a different
+        // body, and a signed return URL differs from one attempt to the next.
+        $key = is_string($payload['idempotencyKey'] ?? null)
+            ? hash('sha256', $payload['idempotencyKey'].json_encode($form))
+            : null;
+
+        $session = $this->post('/v1/checkout/sessions', $form, $key);
 
         $url = (string) ($session['url'] ?? '');
 
@@ -149,6 +181,22 @@ class StripeGateway implements ListsSubscriptions, PausesSubscriptions, ReadsCar
             providerId: (string) ($session['id'] ?? ''),
             checkoutUrl: $url,
         );
+    }
+
+    /** @see https://docs.stripe.com/api/checkout/sessions/expire */
+    public function closeCheckout(string $providerId): void
+    {
+        if (! str_starts_with($providerId, 'cs_')) {
+            return;
+        }
+
+        try {
+            $this->post('/v1/checkout/sessions/'.rawurlencode($providerId).'/expire', []);
+        } catch (ProviderUnavailable $e) {
+            throw $e;
+        } catch (RuntimeException) {
+            // Not open any more: paid, or expired by itself. The session says which.
+        }
     }
 
     /**
@@ -201,6 +249,7 @@ class StripeGateway implements ListsSubscriptions, PausesSubscriptions, ReadsCar
             // Stripe's mandate is the PaymentMethod. It is what a later
             // off-session charge names, and the four digits above are its own.
             mandateId: $this->firstString([$method['id'] ?? null]),
+            name: $this->firstString([$session['customer_details']['name'] ?? null]),
         );
     }
 
@@ -285,30 +334,52 @@ class StripeGateway implements ListsSubscriptions, PausesSubscriptions, ReadsCar
      * running total — booking that would count the first refund a second time
      * when the second one arrives.
      *
-     * @return array<int, array{id: string, amount: int}>
+     * @return list<array{id:string,amount:int,token?:string,pending?:bool,failed?:bool}>
      */
-    public function refundsFor(string $chargeId): array
+    public function refundsFor(string $chargeId, bool $includeUnsettled = false): array
     {
-        $list = $this->get('/v1/refunds', ['charge' => $chargeId, 'limit' => 100]);
-
+        $query = [str_starts_with($chargeId, 'pi_') ? 'payment_intent' : 'charge' => $chargeId, 'limit' => 100];
         $refunds = [];
-
-        foreach ((array) ($list['data'] ?? []) as $refund) {
-            if (! is_array($refund)) {
-                continue;
+        $seen = [];
+        do {
+            $list = $this->get('/v1/refunds', $query);
+            if (! is_array($list['data'] ?? null)) {
+                throw new ProviderUnavailable('Missing Stripe refund list.');
             }
+            $cursor = null;
+            foreach ($list['data'] as $refund) {
+                $id = $refund['id'] ?? null;
+                $amount = $refund['amount'] ?? null;
+                $status = $refund['status'] ?? null;
+                if (! is_string($id) || $id === '' || ! is_int($amount) || $amount <= 0) {
+                    if ($includeUnsettled) {
+                        throw new ProviderUnavailable('Invalid Stripe refund.');
+                    }
 
-            $id = $refund['id'] ?? null;
-            $amount = $refund['amount'] ?? null;
-
-            // Only a refund that actually succeeded. Stripe keeps `failed` and
-            // `canceled` ones in the same list, and booking those would show a
-            // buyer money back that never left the account.
-            if (is_string($id) && $id !== '' && is_int($amount) && $amount > 0
-                && in_array($refund['status'] ?? 'succeeded', ['succeeded', 'pending'], true)) {
-                $refunds[] = ['id' => $id, 'amount' => $amount];
+                    continue;
+                }
+                $cursor = $id;
+                $row = ['id' => $id, 'amount' => $amount];
+                if ($status !== 'succeeded') {
+                    if (! $includeUnsettled) {
+                        continue;
+                    }
+                    $row[in_array($status, ['failed', 'canceled'], true) ? 'failed' : 'pending'] = true;
+                }
+                if (is_string($token = $refund['metadata']['payments_refund'] ?? null)) {
+                    $row['token'] = $token;
+                }
+                $refunds[] = $row;
             }
-        }
+            if (empty($list['has_more'])) {
+                break;
+            }
+            if (! $cursor || isset($seen[$cursor])) {
+                throw new ProviderUnavailable('Incomplete Stripe refund list.');
+            }
+            $seen[$cursor] = true;
+            $query['starting_after'] = $cursor;
+        } while (true);
 
         return $refunds;
     }
@@ -1148,8 +1219,28 @@ class StripeGateway implements ListsSubscriptions, PausesSubscriptions, ReadsCar
             // know that id — and there is nothing to gain by asking again. A
             // 5xx or a rate limit is not an answer at all, and a webhook that
             // treated it as one would burn its only delivery during an outage.
+            if ($call === 'POST /v1/refunds' && $status >= 400 && $status < 500) {
+                throw new RefundRejected('Stripe refused the refund.', $status);
+            }
+
             if ($status >= 500 || $status === 429) {
                 throw new ProviderUnavailable("statamic-payments: Stripe could not answer [{$call}] ({$status}): {$message}");
+            }
+
+            // Ein abgelehnter Schluessel (401, 403) ist ebenfalls keine Antwort
+            // ueber die Sache, sondern ueber diese Seite. Als Ablehnung gelesen
+            // macht `Fulfilment::fetch()` daraus „unbekannt", der Webhook sagt
+            // 200, und nach einer Schluesselrotation wird niemand mehr
+            // erfuellt. Fuer `Transport::isTransient()` heisst das: die Zeile
+            // bleibt beansprucht und der naechste Durchlauf fragt nach, was
+            // laut dort nur Warten kostet.
+            if ($status === 401 || $status === 403) {
+                RejectedKey::report('Stripe', 'STRIPE_KEY', [
+                    'call' => $call,
+                    'status' => $status,
+                ]);
+
+                throw new ProviderUnavailable("statamic-payments: Stripe rejected the API key for [{$call}] ({$status}): {$message}");
             }
 
             throw new RuntimeException("statamic-payments: Stripe refused [{$call}] with {$status}: {$message}");
@@ -1162,5 +1253,43 @@ class StripeGateway implements ListsSubscriptions, PausesSubscriptions, ReadsCar
         }
 
         return $body;
+    }
+
+    /** @return array<string,mixed> */
+    public function fetchRefund(string $id): array
+    {
+        return $this->get('/v1/refunds/'.rawurlencode($id));
+    }
+
+    public function refundTarget(string $providerId): string
+    {
+        if (str_starts_with($providerId, 'in_')) {
+            $invoice = $this->get('/v1/invoices/'.rawurlencode($providerId));
+            $providerId = (string) ($invoice['payment_intent'] ?? $invoice['charge'] ?? '');
+        }
+        if (str_starts_with($providerId, 'cs_')) {
+            $session = $this->get('/v1/checkout/sessions/'.rawurlencode($providerId));
+            $providerId = (string) ($session['payment_intent'] ?? '');
+        }
+        if (! str_starts_with($providerId, 'pi_') && ! str_starts_with($providerId, 'ch_')) {
+            throw new ProviderUnavailable('Missing Stripe refund target.');
+        }
+
+        return $providerId;
+    }
+
+    public function refund(string $target, int $amountCent, string $currency, string $token): array
+    {
+        $refund = $this->post('/v1/refunds', [
+            str_starts_with($target, 'pi_') ? 'payment_intent' : 'charge' => $target,
+            'amount' => $amountCent,
+            'metadata' => ['payments_refund' => $token],
+        ], $token);
+
+        if (empty($refund['id']) || ! in_array($refund['status'] ?? null, ['succeeded', 'pending'], true)) {
+            throw new ProviderUnavailable('Stripe did not confirm the refund request.');
+        }
+
+        return ['reference' => $refund['id'], 'completed' => $refund['status'] === 'succeeded'];
     }
 }

@@ -1,5 +1,218 @@
 # Changelog
 
+## 1.37.2 — 2026-12-25
+
+### Fixed
+
+- `EntitlementRenewed` is sent once the renewal is committed. Before, it went out while the transaction was still open: a queued listener could read the old end date, and a renewal that was rolled back and tried again was announced each time. A listener that fails is reported and no longer undoes the renewal.
+- Insights: a metric that joins the items of a payment, such as the shipping revenue of statamic-storefront, failed with an ambiguous column `meta` since 1.37.0.
+
+### Upgrading
+
+- No migration, no new config key.
+
+## 1.37.1 — 2026-12-24
+
+Security release for sites on 1.33 to 1.37. It contains only the fix that 1.32.1 brought to 1.32.
+
+### Security
+
+- One-click offers: the order link is now signed, names payment and product itself, expires after 60 minutes and works only in the browser session that started the checkout. A payment number alone no longer reaches a stored card.
+- Two browsers that name the same buyer and basket no longer share one open payment.
+
+### Upgrading
+
+- No migration, no new config key.
+- A template that builds the form itself must post to `{{ action }}` of `{{ payments:offer }}`. Posting `payment` and `product` to the bare route is refused.
+- A buyer who is at the provider while you update is not shown the one-click offer afterwards. The order itself is not affected.
+- If your code starts a checkout without `replaces`, a buyer who logs in between two clicks gets a second open checkout, because the login changes the session. Pass the cart's unpaid payments as `replaces` to lead them back to the first one.
+
+## 1.37.0 — 2026-12-23
+
+### Added
+
+- A host's own Mollie adapter, registered under its own handle with `Gateways::register()` for accounts that are not this site's (Mollie Connect), can refund: `RefundRequests::enabled()` accepts its payments, and a failed refund on such an account is noticed. Before, both only worked for the handle `mollie`.
+- `meta.sold_by` on a payment names somebody else as the seller. Such a payment is left out of the revenue figures, and its buyer is not sent to LeadHub.
+
+### Fixed
+
+- A database error while the provider was being asked about a payment was answered like an unknown payment, with a 200. The provider stopped calling, and the news was lost. It is answered with a 500 now, and the provider calls again.
+
+### Upgrading
+
+- No migration, no new config key.
+
+## 1.36.1 — 2026-12-23
+
+### Fixed
+
+- Control Panel, subscriptions: the difference charged for a switch is listed among the payments of its subscription, also when the switch was finished by the sweep or released to the old product. Before, that money was not shown anywhere on the subscription.
+
+### Upgrading
+
+- No migration, no new config key.
+
+## 1.36.0 — 2026-12-23
+
+### Added
+
+- `Checkout::close($payment)` ends an open checkout its buyer came back from and frees the stock it reserved. The provider is asked first: a checkout that was paid meanwhile is fulfilled instead. Stripe closes any open checkout, Mollie only some payment methods. A gateway of your own can implement `ClosesCheckout`.
+- `Checkout::start(..., replaces: $payments)` takes what the same cart started earlier and has not paid. These checkouts are closed before a new payment starts. If one was paid meanwhile, the start is refused, so nobody pays twice. If the provider keeps one open, the same order leads back to it, however often it is sent. While a direct debit is still settling at Stripe, the same goods cannot be ordered again; the buyer is told that the first payment is still open. A checkout closed this way fires `PaymentFailed`, like one that expires. So does one the provider never answered: after a few minutes it ends, and the provider is asked anew.
+
+### Fixed
+
+- Stripe: a full refund that reached the site before the order was fulfilled and then failed at Stripe left the buyer without the order. The money stayed with the shop, but nothing was delivered. The event about the failed refund now fulfils the payment. If Stripe cannot confirm it, the event is left for redelivery.
+- Stripe: a refund event that could not be handled gives its claim back, so the redelivery and the Resend button work. A refund that cannot be read, or that has an unknown status, is left for redelivery. Before, it was dropped.
+- A full refund that fails after delivery leaves the access withdrawn, as before, but now says so in the log. Restoring it is a human decision.
+- A second refund announced while a failed one still filled the payment was booked with too little, down to zero. The missing part is booked as soon as the first one is reversed.
+- A refund or chargeback booked while an order was being fulfilled could leave the access open for good. The check and the grant now share one transaction that holds the payment row.
+- A paid cycle whose access could not be renewed was only logged. It now stays on the payment as `meta.renewal_pending`, and `payments:agreement-catch-up` renews it. A cycle is claimed, counted and noted in one transaction.
+- A renewal no longer uses the date of the cycle just paid as its end. If the provider names no new date, nothing is renewed and the note stays.
+- The end of a payment plan (`SubscriptionEnded`, `SubscriptionPlanCompleted`) is announced once, also when two runs finish the same plan. A plan the provider already reports as completed still announces it.
+- A failed follow-up charge no longer inherits `agreement_pending` and `renewal_pending` from the first payment.
+
+### Upgrading
+
+- No migration, no new config key. `renewal_pending`, `agreement_pending` and `order_fingerprint` are reserved metadata keys.
+- With statamic-entitlements, Composer now asks for 1.8.4 or later: update both together. Access is now granted inside a transaction, and older versions send `EntitlementGranted` before it is committed. A job queued by a listener could then miss the grant.
+- Schedule `payments:agreement-catch-up`. Nothing does it for you: without it an open renewal stays open, paid and without the access. See "Catching up what stayed open" in the README, also for the last instalment of a plan.
+
+## 1.35.1 — 2026-12-22
+
+### Fixed
+
+- Stripe: a site whose payment numbers start again (a database set up anew on the same Stripe account) could send a buyer to an old checkout, already paid, within 24 hours of an identical order. The `Idempotency-Key` is now random per payment and kept with the request.
+
+### Upgrading
+
+- No migration, no new config key.
+
+## 1.35.0 — 2026-12-22
+
+### Added
+
+- `STATAMIC_PAYMENTS_PROVIDER=stripe` makes Stripe the provider for new payments. No service provider code is needed any more. The default stays `mollie`. An unknown value throws instead of falling back. A `PaymentGateway` binding of the site's own still wins.
+- `Checkout::start()` accepts a trailing `$cancelUrl`: where a buyer lands who turns back at Mollie or Stripe without paying. Addresses off this site are ignored. Without it, nothing changes.
+- Stripe's payment page is prefilled with the email address from the checkout.
+
+### Fixed
+
+- On a site that switched to Stripe, the Mollie webhook asked Stripe about Mollie payments, so renewals and refunds on older Mollie orders were not booked. It now asks Mollie.
+- Stripe: two identical orders sent at the same moment could open two payable checkouts for one payment. The same could happen when Stripe's first answer got lost. The first request is now kept on the payment until Stripe has answered (`meta.provider_request`) and sent again unchanged under the same `Idempotency-Key`.
+- Return addresses must be `http` or `https`.
+
+### Upgrading
+
+- No migration. New optional config key `provider`. When switching to Stripe, keep `MOLLIE_KEY` set for existing orders.
+
+## 1.34.0 — 2026-12-20
+
+### Added
+
+- Bind `Goldnead\StatamicPayments\Contracts\HoldsStock` to reserve physical products during checkout. A refused hold rolls back checkout. Failed payments and expired holds release stock. Resume can reuse a recent open checkout created directly from the same reminder. A new checkout releases holds across the entire resume tree and reserves stock in one transaction.
+- Recurring charges reserve physical items from the current catalogue and commit them during fulfilment. If reservation or booking fails with `false`, the paid cycle still counts towards the existing subscription. The payment carries `meta.stock_unavailable` and emits `StockUnavailableAfterPayment`. Hold shipment for review.
+- A payment received after release sets `meta.stock_unavailable` and dispatches `StockUnavailableAfterPayment` before `PaymentPaid`. Check this flag before shipping.
+- Webhook Manager exposes `payment.stock_status` and the `payments.stock_unavailable` trigger. Unavailable orders cannot start or replace agreements.
+- `PaymentRefunded` and `RefundReversed` carry the optional `refundId` (the primary key of `payment_refunds`).
+- Checkout records `price_bound: true` on payment items for fixed-price products.
+
+### Changed
+
+- Checkout, resumed orders, one-click purchases and subscriptions protect fixed-price goods, single offers referencing them and bundles containing them from vouchers. Trial pricing applies only to the primary item. Ineffective vouchers leave no discount code. Vouchers are capped at the eligible subtotal. A fixed-price plan keeps its full price on subsequent charges.
+- Reservations use product or variant handles across offers. Checkout creation errors leave stock reserved. A failed release no longer interrupts the sweep or reminders.
+- On a trial subscription with extras, the full difference between regular and trial prices now belongs to the subscription line. Extras retain their prices. The order total stays the same, but line amounts and tax allocation across different rates can change.
+
+### Fixed
+
+- A checkout response arriving after a paid webhook preserves the payment status and stock warning.
+
+### Upgrading
+
+- Merchants who set a trial price on a `price_bound` subscription are responsible for that price. The agreed trial price applies to the primary item even when vouchers are blocked.
+- Shipping fingerprints now include physical handles and price protection. Finish open shipping checkouts before upgrading from 1.33.0. Resuming an old quote returns `shipping_changed`, and restarting can create another provider payment.
+- Allow the new nullable `payment.stock_status` field in strict webhook schemas, including installations without stock tracking. The metadata keys `stock_unavailable` and `stock_event_pending` are reserved.
+- Stock booking and the fulfilment claim share a transaction. An exception rolls both back for webhook redelivery. Keep listeners idempotent. If the sweep or a new resume releases stock before a retry succeeds, the payment is recorded with `meta.stock_unavailable`. Stop shipment and review the order for a refund.
+- Run migrations for the nullable `payments.stock_status` column. Stock tracking is optional. Implement atomic holds and idempotent releases and commits on the same database connection. Return `false` from `commit(Payment $payment): bool` for an unavailable hold, and `true` for a successful or previously completed sale.
+- Schedule `payments:sweep-abandoned` regularly even with reminders disabled. It releases unfulfilled holds after `stock.hold_days` (default 3), including outstanding holds after refunds or chargebacks. An unpaid `initiated` payment without a saved checkout URL expires sooner once it is older than `stock.orphan_minutes` (default 30). Both limits count from payment creation.
+- Set `price_bound: true` on catalogue entries that must keep their full price. Existing agreements are unchanged.
+
+## 1.33.0 — 2026-12-20
+
+### Added
+
+- Checkout accepts a separate `shipping_address` in `PaymentDetails`. Supply `name` or `company`, `line1`, optional `line2`, `postal_code`, `city` and a two-letter `country`. The address stays in `meta.shipping_address` alongside the billing address. Both appear in the Control Panel and customer portal. Mollie receives `shippingAddress` and Stripe receives `payment_intent_data.shipping`, including when collecting a mandate.
+- `Checkout::start()` and `Subscriptions::start()` accept a trailing `Support\Shipping` quote from the shop (method, label, amount in cents, `requiresAddress`). Even free collection gets its own `PaymentItem` with `kind=shipping` and quantity one. Stripe and Mollie charge the discounted basket plus shipping once. Shipping receives no discount and grants no access. Set `requiresAddress` to false for collection to discard the delivery address.
+- `WithdrawalConfirmed` carries the confirmed withdrawal and the matched payment, which can be null. If a listener throws, repeating confirmation retries the event without resending either email.
+- The Control Panel payment detail page lets staff refund individual quantities, including shipping, on paid Stripe and Mollie orders. `RefundLines` calculates the remaining amounts after discounts and earlier refunds. Staff review the total and confirm within ten minutes. `RefundRequests` checks the provider's refund history before submitting and blocks further submissions while a refund is pending.
+- `Refunds::record()` accepts an optional fourth argument, `$lines`. Each entry in `payment_refunds.lines` and `PaymentRefunded::$lines` gives the `payment_item_id`, `quantity` and `amount_cent`. Refunds made in the provider dashboard have no allocation (`null`), so the CP cannot offer further line refunds on that payment.
+
+### Changed
+
+- Products marked `type: physical`, including those in bundles, require a shipping quote. Checkout checks their availability against the delivery country when present. One-click follow-ups refuse physical goods. Resuming checkout keeps the address and quote but refuses a changed basket or price.
+- `Withdrawals` now counts `withdrawal.days` from the receipt date supplied by `Contracts\GoodsReceipt::receivedAt(Payment $payment)`. Bind the contract in the container to supply that date. For goods and mixed baskets without a receipt date the merchant sees no deadline hint. The consent hint (`right_expired_hint`) now requires an entirely digital order.
+- Refunds are booked when Stripe reports `succeeded` or Mollie reports `refunded`. If the provider later reports a booked refund as failed or cancelled, `Refunds` adjusts the refunded total and dispatches `RefundReversed` with the payment, reference, amount in cents and any line allocation.
+
+### Fixed
+
+- `Checkout::resume()` preserves `meta.subscription_intent` on instalment offers so paying the resumed checkout schedules the remaining charges. It refuses to resume if mandate collection is unavailable or the original schedule has changed.
+- When a full Stripe refund arrives before fulfilment, the later payment notification records the payment without granting access or triggering invoice listeners.
+
+### Upgrading
+
+- Run `php artisan migrate` for `2026_12_20_140000_add_payment_refund_lines.php`, `2026_12_20_150000_add_withdrawal_event_pending.php` and `2026_12_20_160000_track_refund_delivery_and_reversal.php`. No new config key.
+- Add `refund.updated` and `refund.failed` to your Stripe webhook so pending refunds can settle and failed requests can be released.
+- Grant `refund payments` to staff who may issue refunds in the CP. On multi-brand sites the active brand must own the payment.
+- The `shipping:` prefix is now reserved for shipping lines. Rename any product handles that use it.
+
+## 1.32.1 — 2026-12-23
+
+Security release for sites on 1.32. It contains only this fix.
+
+### Security
+
+- One-click offers: the order link is now signed, names payment and product itself, expires after 60 minutes and works only in the browser session that started the checkout. A payment number alone no longer reaches a stored card.
+- Two browsers that name the same buyer and basket no longer share one open payment.
+
+### Upgrading
+
+- No migration, no new config key.
+- A template that builds the form itself must post to `{{ action }}` of `{{ payments:offer }}`. Posting `payment` and `product` to the bare route is refused.
+
+## 1.32.0 — 2026-11-18
+
+### Added
+
+- `payments:agreement-catch-up` (`--dry-run` lists without acting): redoes the subscription step (count a cycle, create a new agreement, end a replaced one) of payments that carry `meta.agreement_pending` after a partial failure. Run it from your scheduler or by hand. No migration, no new config key.
+
+### Changed
+
+- Subscription replacement: the credit of a purchase that ends an older agreement is now kept on the payment at the first run, in `meta.replacement_credit` (`cent`, `days`, `from`), and only where there is something to replace. A catch-up after a partial failure (`payments:agreement-catch-up`) reuses that value instead of recalculating it, so the new agreement's first charge and the `SubscriptionReplaced` credit stay the ones of the first run. Payments without a replacement are unchanged. No migration, no new config key.
+
+### Fixed
+
+- A rejected API key (401 or 403) is no longer read as an unknown payment. `MollieGateway::fetch()` and every Stripe call now throw `ProviderUnavailable` and log an error naming the key setting; the webhook answers 503 and the provider keeps redelivering until the key is fixed. Before, the webhook answered 200 and, after a key rotation, nobody was fulfilled, with a warning as the only trace. For Stripe calls outside the webhook a rejected key now counts as transient in `Transport::isTransient()` (the row stays claimed and the next run asks again). No migration, no new config key.
+- **Monitoring:** on top of the error per call, a rejected key writes one `Log::critical` per provider and hour („Stripe rejects the API key; no payment from Stripe is fulfilled until STRIPE_KEY is fixed", same for Mollie), claimed through `Cache::add`. Point your log alerting (Sentry, Bugsink, a log watcher) at `critical` to hear about a rotated key within the hour. Needs a shared cache store across workers for the once-per-hour limit to hold.
+- Fulfilment: a failure after the fulfilment claim but before `PaymentPaid` (a save of the buyer's email, name, country or card, or the abandonment cleanup) now gives the claim back and reaches the caller, so the provider redelivers. Before, the claim stayed staked, every redelivery saw it as taken, and the payment stayed paid without `PaymentPaid` for good. No migration, no new config key.
+- Mollie: refunds are now recorded. Before, nothing read them: `refunded_cent` stayed 0, `PaymentRefunded` never fired, `WithdrawOnRefund` never ran and a fully refunded buyer kept access. Mollie calls the payment's webhook when a refund turns `processing`, `refunded` or `failed`; when `amountRefunded` is above zero the gateway now reads `GET /v2/payments/{id}/refunds` and books every refund in status `refunded` under its own id through `Refunds::record()` (once per id). **A refund is booked only once Mollie reports it `refunded`, not when it is started**: `processing` can still turn `failed`, `queued` and `pending` can still be cancelled, and `failed` and `canceled` are never booked. Refunds are noted after fulfilment, so a full refund seen on the first successful delivery withdraws the access it just granted. New `RemotePayment::$refunds`. No migration, no new config key.
+- Refunds: when a `PaymentRefunded` listener throws (withdrawing access, a mail), `Refunds::record()` now rolls back this refund's booking and claim and rethrows, so the provider redelivers and the refund is booked and announced again. Before, claim and booking stayed, every redelivery saw the refund as known, and the event never fired again: money back, access open. An earlier refund on the same payment is kept. For this to reach the rollback, `EntitlementsBridge::revokeFor()` now rethrows the first failure after logging it and after trying every other grant (it used to swallow it); this also lets `Chargebacks::record()` roll back and retry a failed withdrawal. No migration, no new config key.
+- Stripe subscriptions: when `invoice.paid` wins the fulfilment claim before the checkout session, the buyer's name from the session is now still taken over into an empty `Payment::name`. Before, the second delivery returned at the taken claim and the name was lost for good. A name already set is never overwritten; no second `PaymentPaid`. No migration, no new config key.
+
+### Upgrading
+
+- No migration, no new config key. Behaviour changes to know: a rejected Stripe or Mollie key now answers the webhook with 503 (the provider redelivers) and writes one `Log::critical` per provider and hour; Mollie refunds are now booked; a throwing `PaymentRefunded` listener rolls the refund back so the provider redelivers.
+
+## 1.31.2 — 2026-11-17
+
+### Fixed
+
+- Stripe: the buyer's name from the checkout (`customer_details.name`) is now taken over into `Payment::name`, also in funnel mode `billing=minimal`, so invoices carry it. A name the funnel set wins; an empty Stripe name overwrites nothing. No migration, no new config key.
+
+## 1.31.1 — 2026-11-16
+
+### Changed
+
+- The package download no longer contains `art/` and `MARKETPLACE.md` (`export-ignore`). No code change, no migration, no new config key.
+
 ## 1.31.0 — 2026-10-17
 
 ### Changed

@@ -22,6 +22,8 @@ use LogicException;
  * @property int $amount_cent
  * @property string $currency
  * @property string $status
+ * @property string|null $stock_status
+ * @property string|null $checkout_key
  * @property string|null $email
  * @property string|null $name
  * @property Carbon|null $consent_at
@@ -245,7 +247,7 @@ class Payment extends Model
      */
     public function itemsTotalCent(): int
     {
-        return $this->items->sum(fn (PaymentItem $item) => $item->lineTotalCent());
+        return $this->items->sum(fn (PaymentItem $item) => $item->discountedTotalCent());
     }
 
     public function isPaid(): bool

@@ -4,14 +4,18 @@ namespace Goldnead\StatamicPayments\Tests\Feature;
 
 use Goldnead\StatamicPayments\Events\PaymentFailed;
 use Goldnead\StatamicPayments\Events\PaymentPaid;
+use Goldnead\StatamicPayments\Events\PaymentRefunded;
+use Goldnead\StatamicPayments\Events\RefundReversed;
 use Goldnead\StatamicPayments\Models\Payment;
 use Goldnead\StatamicPayments\Models\Subscription;
+use Goldnead\StatamicPayments\Support\Refunds;
 use Goldnead\StatamicPayments\Tests\TestCase;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
 use PHPUnit\Framework\Attributes\Test;
 
@@ -108,6 +112,151 @@ class StripeWebhookTest extends TestCase
     }
 
     // ------------------------------------------------------------- signature
+
+    #[Test]
+    public function failed_legacy_refund_is_reversed_once(): void
+    {
+        $payment = $this->stripePayment('ch_old');
+        $payment->forceFill(['refunded_cent' => 1900, 'refunded_at' => now(), 'meta' => ['refunds' => ['re_old']]])->save();
+        DB::table('payment_refunds')->insert(['payment_id' => $payment->id, 'reference' => 're_old', 'amount_cent' => 1900]);
+        $refund = ['id' => 're_old', 'charge' => 'ch_old', 'amount' => 1900, 'status' => 'failed'];
+        Http::fake(['*/v1/refunds/re_old' => Http::response($refund)]);
+        Event::fake([RefundReversed::class]);
+        foreach (['evt_one', 'evt_two'] as $id) {
+            $this->deliver($this->body($id, 'refund.failed', $refund))->assertOk();
+        }
+        $this->assertFalse(app(Refunds::class)->record($payment, 1900, 're_old'));
+        $this->assertSame(0, $payment->fresh()->refunded_cent);
+        $this->assertNull($payment->fresh()->refunded_at);
+        $this->assertSame([], $payment->fresh()->meta['refunds']);
+        Event::assertDispatchedTimes(RefundReversed::class, 1);
+    }
+
+    #[Test]
+    public function refund_delivery_is_marked_only_after_processing(): void
+    {
+        $payment = $this->stripePayment('ch_work');
+        $refund = ['id' => 're_work', 'charge' => 'ch_work', 'amount' => 300, 'status' => 'succeeded'];
+        Http::fake(['*/v1/refunds/re_work' => Http::response($refund)]);
+        $attempts = 0;
+        Event::listen(PaymentRefunded::class, function () use (&$attempts) {
+            $this->assertDatabaseMissing('payment_webhook_events', ['event_id' => 'evt_work']);
+            if (++$attempts === 1) {
+                throw new \RuntimeException('interrupted');
+            }
+        });
+        $body = $this->body('evt_work', 'refund.updated', $refund);
+        $this->deliver($body)->assertStatus(500);
+        $this->assertDatabaseMissing('payment_webhook_events', ['event_id' => 'evt_work']);
+        $this->deliver($body)->assertOk();
+        $this->assertDatabaseHas('payment_webhook_events', ['event_id' => 'evt_work']);
+        $this->assertSame(300, $payment->fresh()->refunded_cent);
+        $this->assertSame(2, $attempts);
+    }
+
+    #[Test]
+    public function a_committed_dashboard_booking_replays_its_pending_event_only(): void
+    {
+        $payment = $this->stripePayment('ch_replay');
+        $payment->forceFill(['refunded_cent' => 300, 'refunded_at' => now(), 'meta' => ['refunds' => ['re_replay']]])->save();
+        DB::table('payment_refunds')->insert(['payment_id' => $payment->id, 'reference' => 're_replay', 'amount_cent' => 300, 'event_pending' => true]);
+        Event::fake([PaymentRefunded::class]);
+        $refund = ['id' => 're_replay', 'charge' => 'ch_replay', 'amount' => 300, 'status' => 'succeeded'];
+        Http::fake(['*/v1/refunds/re_replay' => Http::response($refund)]);
+        foreach (['evt_retry', 'evt_repeat'] as $id) {
+            $this->deliver($this->body($id, 'refund.updated', $refund))->assertOk();
+        }
+        $this->assertSame(300, $payment->fresh()->refunded_cent);
+        $this->assertDatabaseHas('payment_refunds', ['reference' => 're_replay', 'event_pending' => false]);
+        Event::assertDispatchedTimes(PaymentRefunded::class, 1);
+    }
+
+    #[Test]
+    public function full_refund_before_payment_prevents_fulfilment(): void
+    {
+        $payment = $this->stripePayment('pi_early');
+        Event::fake([PaymentRefunded::class, PaymentPaid::class]);
+        $refund = ['id' => 're_early', 'charge' => 'ch_early', 'payment_intent' => 'pi_early', 'amount' => 1900, 'status' => 'succeeded'];
+        Http::fake([
+            '*/v1/refunds/re_early' => Http::response($refund),
+            '*/v1/checkout/sessions?*' => Http::response(['data' => []]),
+            '*/v1/payment_intents/pi_early*' => Http::response(['id' => 'pi_early', 'status' => 'succeeded']),
+        ]);
+        $this->deliver($this->body('evt_first', 'refund.updated', $refund))->assertOk();
+        $this->deliver($this->body('evt_second', 'payment_intent.succeeded', ['id' => 'pi_early']))->assertOk();
+        $this->assertSame(1900, $payment->fresh()->refunded_cent);
+        $this->assertNull($payment->fresh()->fulfilled_at);
+        $this->assertTrue($payment->fresh()->isPaid());
+        Event::assertNotDispatched(PaymentPaid::class);
+        Http::assertSent(fn ($request) => str_contains($request->url(), '/payment_intents/pi_early'));
+    }
+
+    #[Test]
+    public function all_stripe_refund_pages_are_booked(): void
+    {
+        $payment = $this->stripePayment('ch_pages');
+        Event::fake([PaymentRefunded::class]);
+        $rows = array_map(fn ($n) => ['id' => 're_'.$n, 'amount' => 1, 'status' => 'succeeded'], range(1, 101));
+        Http::fake(['*/v1/refunds?*' => Http::sequence()->push(['data' => array_slice($rows, 0, 100), 'has_more' => true])
+            ->push(['data' => [$rows[100]], 'has_more' => false])]);
+        $this->deliver($this->body('evt_pages', 'charge.refunded', ['id' => 'ch_pages']))->assertOk();
+        Http::assertSent(fn ($request) => ($request['starting_after'] ?? null) === 're_100');
+        $this->assertSame(101, $payment->fresh()->refunded_cent);
+        Event::assertDispatchedTimes(PaymentRefunded::class, 101);
+    }
+
+    #[Test]
+    public function pending_charge_refund_waits_for_successful_update(): void
+    {
+        $payment = $this->stripePayment('pi_pending');
+        $payment->update(['status' => Payment::STATUS_PAID]);
+        Event::fake([PaymentRefunded::class]);
+        $refund = ['id' => 're_pending', 'charge' => 'ch_pending', 'amount' => 1900, 'payment_intent' => 'pi_pending'];
+        Http::fake([
+            '*/v1/checkout/sessions?*' => Http::response(['data' => []]),
+            '*/v1/refunds?*' => Http::response(['data' => [$refund + ['status' => 'pending']]]),
+            '*/v1/refunds/re_pending' => Http::response($refund + ['status' => 'succeeded']),
+        ]);
+        $this->deliver($this->body('evt_pending', 'charge.refunded', ['id' => 'ch_pending', 'payment_intent' => 'pi_pending']))->assertOk();
+        $this->assertSame(0, $payment->fresh()->refunded_cent);
+        Event::assertNotDispatched(PaymentRefunded::class);
+        foreach (['evt_updated', 'evt_repeat'] as $event) {
+            $this->deliver($this->body($event, 'refund.updated', $refund + ['status' => 'succeeded']))->assertOk();
+        }
+        $this->assertSame(1900, $payment->fresh()->refunded_cent);
+        Event::assertDispatchedTimes(PaymentRefunded::class, 1);
+    }
+
+    #[Test]
+    public function failed_refund_releases_only_the_matching_request(): void
+    {
+        $payment = $this->stripePayment('pi_failed');
+        $token = (string) Str::uuid();
+        DB::table('payment_refund_requests')->insert(['payment_id' => $payment->id, 'token' => $token, 'created_at' => now(), 'amount_cent' => 300, 'lines' => '[]']);
+        $refund = ['id' => 're_failed', 'charge' => 'ch_failed', 'payment_intent' => 'pi_failed', 'amount' => 300, 'status' => 'failed', 'metadata' => ['payments_refund' => $token]];
+        Http::fake([
+            '*/v1/checkout/sessions?*' => Http::response(['data' => []]),
+            '*/v1/refunds/re_failed' => Http::response($refund),
+        ]);
+        $this->deliver($this->body('evt_failed', 'refund.failed', $refund))->assertOk();
+        $this->assertDatabaseCount('payment_refund_requests', 0);
+        $this->assertSame(0, $payment->fresh()->refunded_cent);
+    }
+
+    #[Test]
+    public function direct_charge_refund_recovers_a_lost_response(): void
+    {
+        $payment = $this->stripePayment('ch_direct');
+        $payment->update(['status' => Payment::STATUS_PAID]);
+        $item = $payment->items()->create(['product' => 'cd', 'name' => 'CD', 'amount_cent' => 300]);
+        $token = (string) Str::uuid();
+        DB::table('payment_refund_requests')->insert(['payment_id' => $payment->id, 'token' => $token, 'created_at' => now(), 'amount_cent' => 300, 'lines' => json_encode([['payment_item_id' => $item->id, 'amount_cent' => 300, 'quantity' => 1]])]);
+        Http::fake(['*/v1/refunds?*' => Http::response(['data' => [['id' => 're_direct', 'amount' => 300, 'status' => 'succeeded', 'metadata' => ['payments_refund' => $token]]]])]);
+        $this->deliver($this->body('evt_direct', 'charge.refunded', ['id' => 'ch_direct']))->assertOk();
+        $this->assertSame(300, $payment->fresh()->refunded_cent);
+        $this->assertDatabaseCount('payment_refund_requests', 0);
+        $this->assertNotNull(DB::table('payment_refunds')->value('lines'));
+    }
 
     #[Test]
     public function a_signed_delivery_is_acted_on(): void

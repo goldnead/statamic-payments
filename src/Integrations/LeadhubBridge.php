@@ -82,7 +82,7 @@ class LeadhubBridge
      */
     public function recordPurchase(Payment $payment): void
     {
-        if (! $this->available()) {
+        if (! $this->available() || $this->isSoldByAnother($payment)) {
             return;
         }
 
@@ -176,7 +176,7 @@ class LeadhubBridge
      */
     public function recordRefund(Payment $payment, int $amountCent, bool $isFull): void
     {
-        if (! $this->available()) {
+        if (! $this->available() || $this->isSoldByAnother($payment)) {
             return;
         }
 
@@ -219,6 +219,12 @@ class LeadhubBridge
                 'exception' => $e->getMessage(),
             ]);
         }
+    }
+
+    /** The buyer is a customer of whoever sold it, and never agreed to be in this site's CRM. */
+    protected function isSoldByAnother(Payment $payment): bool
+    {
+        return isset($payment->meta['sold_by']);
     }
 
     /**

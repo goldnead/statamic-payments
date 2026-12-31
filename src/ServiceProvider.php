@@ -32,6 +32,7 @@ use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\RateLimiter;
+use InvalidArgumentException;
 use Mollie\Api\MollieApiClient;
 use Statamic\Actions\Action;
 use Statamic\Facades\CP\Nav;
@@ -79,7 +80,17 @@ class ServiceProvider extends AddonServiceProvider
         // binding in the host, and the tests bind a fake so no test ever needs
         // the network — which is what makes the security properties testable at
         // all.
-        $this->app->bind(PaymentGateway::class, MollieGateway::class);
+        $this->app->bindIf(PaymentGateway::class, fn ($app) => match ($provider = is_bool($set = config('statamic-payments.provider')) ? var_export($set, true) : strtolower(trim((string) $set))) {
+            '', 'mollie' => $app->make(MollieGateway::class),
+            'stripe' => $app->make(StripeGateway::class),
+            // A typo must not quietly send buyers to the other provider.
+            default => throw new InvalidArgumentException("statamic-payments: unknown provider [{$provider}]. Set STATAMIC_PAYMENTS_PROVIDER to mollie or stripe, or bind PaymentGateway yourself."),
+        });
+
+        $this->app->bind(StripeGateway::class, fn () => new StripeGateway(
+            (string) config('statamic-payments.stripe.key', ''),
+            (string) config('statamic-payments.stripe.api_base', 'https://api.stripe.com'),
+        ));
 
         // Which provider a row belongs to, decided by the row's own `provider`
         // column rather than by whatever the binding above happens to be. A
@@ -103,10 +114,7 @@ class ServiceProvider extends AddonServiceProvider
             // Ships with the package, costs nothing where it is unused: the
             // class is only built when a row actually says `stripe`, and it
             // refuses to talk to Stripe without a key.
-            $gateways->register('stripe', fn () => new StripeGateway(
-                (string) config('statamic-payments.stripe.key', ''),
-                (string) config('statamic-payments.stripe.api_base', 'https://api.stripe.com'),
-            ));
+            $gateways->register('stripe', fn () => $app->make(StripeGateway::class));
 
             return $gateways;
         });
@@ -456,6 +464,8 @@ class ServiceProvider extends AddonServiceProvider
     {
         Permission::extend(function () {
             Permission::group('statamic-payments', __('statamic-payments::messages.permission_group'), function () {
+                Permission::register('refund payments')
+                    ->label(__('statamic-payments::messages.refund_permission'));
                 Permission::register('handle payment withdrawals')
                     ->label(__('statamic-payments::messages.permission_handle_withdrawals'));
                 Permission::register('handle payment cancellations')
@@ -562,6 +572,9 @@ class ServiceProvider extends AddonServiceProvider
                 // `Route::bind()` eines anderen Addons gilt für jede Route mit
                 // diesem Parameternamen, siehe routes/web.php. Numerisch am
                 // Router, damit „abc" eine 404 ist und keine Zahlung 0.
+                $router->post('{payPayment}/refund', [PaymentsController::class, 'refund'])
+                    ->whereNumber('payPayment')
+                    ->name('refund');
                 $router->get('{payPayment}', [PaymentsController::class, 'show'])
                     ->whereNumber('payPayment')
                     ->name('show');

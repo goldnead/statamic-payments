@@ -192,6 +192,11 @@ class Catalogue
      */
     public function find(string $handle): ?array
     {
+        // MySQL product keys are commonly case insensitive.
+        if (str_starts_with(strtolower($handle), Shipping::PREFIX)) {
+            return null;
+        }
+
         // `configured()`, not `all()`, and that is the point of the split.
         // A handle arriving here can be anything a browser sent; walking every
         // contributor — and every table behind one — for a handle that does not
@@ -232,7 +237,8 @@ class Catalogue
         // An explicit `0` is somebody saying "this one is free" — the lead
         // magnet at the top of a funnel, the sample chapter — and refusing it
         // meant every free thing had to live outside this addon.
-        if (! is_int($amount) || $amount < 0) {
+        if (! is_int($amount) || $amount < 0
+            || str_starts_with(strtolower((string) ($product['handle'] ?? $handle)), Shipping::PREFIX)) {
             return null;
         }
 
@@ -244,5 +250,55 @@ class Catalogue
             'currency' => (string) Arr::get($product, 'currency', config('statamic-payments.currency', 'EUR')),
             'name' => (string) Arr::get($product, 'name', $handle),
         ];
+    }
+
+    /** @param  array<string, mixed>  $product */
+    public function priceBound(array $product): bool
+    {
+        if (($product['price_bound'] ?? false) === true) {
+            return true;
+        }
+
+        $lead = $product['product'] ?? null;
+        if (is_string($lead) && ($this->find($lead)['price_bound'] ?? false) === true) {
+            return true;
+        }
+
+        // Bundle prices have no per-component allocation.
+        foreach ($product['products'] ?? [] as $handle) {
+            if (($this->find($handle)['price_bound'] ?? false) === true) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** @param array<string, mixed> $product */
+    public function requiresShipping(array $product): bool
+    {
+        return ($product['type'] ?? null) === 'physical' || $this->physicalHandles($product) !== [];
+    }
+
+    /**
+     * Offers expose the lead type and a flat list of actual bundle products.
+     *
+     * @param  array<string, mixed>  $product
+     * @return list<string>
+     */
+    public function physicalHandles(array $product): array
+    {
+        $handles = [];
+        foreach ($product['products'] ?? [] as $handle) {
+            if (($this->find($handle)['type'] ?? null) === 'physical') {
+                $handles[] = $handle;
+            }
+        }
+
+        if ($handles === [] && ($product['type'] ?? null) === 'physical') {
+            $handles[] = (string) ($product['product'] ?? $product['handle']);
+        }
+
+        return $handles;
     }
 }

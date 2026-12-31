@@ -31,6 +31,13 @@ use Throwable;
  */
 class FollowUp
 {
+    private ?string $refusal = null;
+
+    public function refusal(): ?string
+    {
+        return $this->refusal;
+    }
+
     public function __construct(protected PaymentGateway $gateway) {}
 
     /** Whether this site can charge a returning buyer at all. */
@@ -129,6 +136,24 @@ class FollowUp
     }
 
     /**
+     * This payment and every order it grew out of, the first one last.
+     *
+     * @return non-empty-list<int>
+     */
+    public function chain(Payment $payment): array
+    {
+        $ids = [(int) $payment->getKey()];
+        $parent = $payment->parent_payment_id;
+
+        while ($parent !== null && ! in_array((int) $parent, $ids, true)) {
+            $ids[] = (int) $parent;
+            $parent = Payment::query()->whereKey($parent)->value('parent_payment_id');
+        }
+
+        return $ids;
+    }
+
+    /**
      * Charge the accepted offer.
      *
      * Returns the new payment, or null if it was refused — and a refusal is the
@@ -147,6 +172,8 @@ class FollowUp
      */
     public function accept(Payment $original, string $productHandle, array $context = [], array|PaymentDetails $details = [], ?string $buyerEmail = null, ?Discount $discount = null): ?Payment
     {
+        $this->refusal = null;
+
         // **No `CheckoutGuard` on this path, on purpose** (decision 23.09.2026,
         // funnels 6167932). A one-click upsell charges a card that a paid order
         // already put on file, for the buyer of that order: there is no card
@@ -174,16 +201,23 @@ class FollowUp
             return null;
         }
 
-        $product = app(Catalogue::class)->find($productHandle);
+        $catalogue = app(Catalogue::class);
+        $product = $catalogue->find($productHandle);
 
         if (! $product) {
+            return null;
+        }
+
+        if ($catalogue->requiresShipping($product)) {
+            $this->refusal = CheckoutGuard::message('physical_follow_up');
+
             return null;
         }
 
         // The row exists before the provider is called, exactly as at checkout:
         // the other order loses the payment if the process dies in between, and
         // the buyer has by then been charged.
-        $off = $discount?->against((int) $product['amount_cent']) ?? 0;
+        $off = $catalogue->priceBound($product) ? 0 : $discount?->against((int) $product['amount_cent']) ?? 0;
 
         $payment = DB::transaction(function () use ($original, $product, $context, $details, $discount, $off): Payment {
             // Die Angaben des Aufrufers kommen in dasselbe INSERT wie alles

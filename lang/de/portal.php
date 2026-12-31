@@ -80,6 +80,7 @@ return [
     'order_title' => 'Bestellung vom :date',
     'order_back' => 'Zurück zur Übersicht',
     'order_lines' => 'Positionen',
+    'order_discount' => 'Rabatt',
     'order_total' => 'Gesamt',
     'order_invoice' => 'Rechnung',
     'order_invoice_download' => 'Rechnung :number herunterladen',

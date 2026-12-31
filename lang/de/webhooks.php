@@ -9,6 +9,7 @@
 return [
     'triggers' => [
         'paid' => 'Zahlungen: Zahlung eingegangen',
+        'stock_unavailable' => 'Zahlungen: Ware nicht verfügbar',
         'failed' => 'Zahlungen: Zahlung fehlgeschlagen',
         'refunded' => 'Zahlungen: Zahlung erstattet',
         'charged_back' => 'Zahlungen: Zahlung zurückgebucht',
@@ -32,6 +33,7 @@ return [
 
     'descriptions' => [
         'paid' => 'Einmal, sobald der Anbieter eine Zahlung als bezahlt bestätigt.',
+        'stock_unavailable' => 'Die Zahlung ist eingegangen, aber die Ware ist nicht mehr reserviert.',
         'failed' => 'Wenn eine Zahlung als fehlgeschlagen, abgelaufen oder abgebrochen gemeldet wird.',
         'refunded' => 'Wenn eine Erstattung zu einer Zahlung verbucht wird, ganz oder teilweise.',
         'charged_back' => 'Wenn die Bank eine Zahlung zurückholt.',

@@ -74,6 +74,7 @@ return [
     'order_title' => 'Order of :date',
     'order_back' => 'Back to the overview',
     'order_lines' => 'Items',
+    'order_discount' => 'Discount',
     'order_total' => 'Total',
     'order_invoice' => 'Invoice',
     'order_invoice_download' => 'Download invoice :number',

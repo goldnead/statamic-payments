@@ -5,6 +5,7 @@ namespace Goldnead\StatamicPayments\Tests\Feature;
 use Goldnead\StatamicPayments\Models\Payment;
 use Goldnead\StatamicPayments\Support\Checkout;
 use Goldnead\StatamicPayments\Support\FollowUp;
+use Goldnead\StatamicPayments\Support\OfferLink;
 use Goldnead\StatamicPayments\Support\PaymentDetails;
 use Goldnead\StatamicPayments\Tests\TestCase;
 use Illuminate\Support\Facades\Log;
@@ -228,9 +229,7 @@ class ConsentTest extends TestCase
 
         $this->travelTo(now()->startOfSecond());
 
-        $this->post(route('statamic-payments.offer.accept'), [
-            'payment' => $original->getKey(),
-            'product' => 'begleit-cd',
+        $this->withSession([OfferLink::SESSION_KEY => [$original->getKey()]])->post(OfferLink::to($original, 'begleit-cd'), [
             'confirmed' => '1',
             'consent_text' => 'Formular-Wortlaut: sofortige Lieferung, Widerrufsrecht erlischt.',
         ])->assertRedirect();
@@ -256,9 +255,7 @@ class ConsentTest extends TestCase
         $original = $this->paidWithConsent();
         $this->gateway->mandates[] = 'cst_maria';
 
-        $this->post(route('statamic-payments.offer.accept'), [
-            'payment' => $original->getKey(),
-            'product' => 'begleit-cd',
+        $this->withSession([OfferLink::SESSION_KEY => [$original->getKey()]])->post(OfferLink::to($original, 'begleit-cd'), [
             'confirmed' => '1',
             'consent_text' => 'Ich stimme nicht zu.',
         ])->assertRedirect();
@@ -276,9 +273,7 @@ class ConsentTest extends TestCase
 
         $english = trans('statamic-payments::messages.order_consent', [], 'en');
 
-        $this->post(route('statamic-payments.offer.accept'), [
-            'payment' => $original->getKey(),
-            'product' => 'begleit-cd',
+        $this->withSession([OfferLink::SESSION_KEY => [$original->getKey()]])->post(OfferLink::to($original, 'begleit-cd'), [
             'confirmed' => '1',
             'consent_text' => $english,
         ])->assertRedirect();
@@ -292,9 +287,7 @@ class ConsentTest extends TestCase
         $original = $this->paidWithConsent();
         $this->gateway->mandates[] = 'cst_maria';
 
-        $this->post(route('statamic-payments.offer.accept'), [
-            'payment' => $original->getKey(),
-            'product' => 'begleit-cd',
+        $this->withSession([OfferLink::SESSION_KEY => [$original->getKey()]])->post(OfferLink::to($original, 'begleit-cd'), [
             'confirmed' => '1',
         ])->assertRedirect();
 

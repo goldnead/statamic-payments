@@ -299,6 +299,42 @@ class CpSubscriptionsScreenTest extends TestCase
     }
 
     #[Test]
+    public function the_difference_charge_of_a_switch_is_listed_with_the_subscription(): void
+    {
+        $subscription = $this->subscription();
+        $other = $this->subscription();
+
+        $zyklus = Payment::create([
+            'provider' => 'fake', 'provider_id' => 'tr_zyklus', 'product' => 'mitgliedschaft',
+            'amount_cent' => 1900, 'currency' => 'EUR', 'status' => Payment::STATUS_PAID,
+            'subscription_id' => $subscription->id,
+        ]);
+        $differenz = Payment::create([
+            'provider' => 'fake', 'provider_id' => 'tr_differenz', 'product' => 'plus',
+            'amount_cent' => 386, 'currency' => 'EUR', 'status' => Payment::STATUS_PAID,
+        ]);
+        // Neuer als der Zyklus, steht also in der Liste oben.
+        $differenz->forceFill(['created_at' => now()->addMinute()])->save();
+        $subscription->forceFill(['meta' => ['switches' => [
+            ['proration_payment_id' => $differenz->id],
+            // Ein Wechsel ohne Anrechnung hat keine Zahlung.
+            ['proration_payment_id' => null],
+        ]]])->save();
+
+        $rows = collect($this->actingAs($this->user())->getJson('/cp/utilities/subscriptions')->json('data'))
+            ->keyBy('id');
+
+        $this->assertSame(
+            [$differenz->id, $zyklus->id],
+            array_column($rows[$subscription->id]['payments'], 'id'),
+        );
+        $this->assertSame([], $rows[$other->id]['payments']);
+        // Sie bleibt ausserhalb der Zyklen: die Spalte steuert Mahnung und
+        // `paidThroughAt()`, dort zaehlt eine Anrechnung nicht.
+        $this->assertNull($differenz->fresh()->subscription_id);
+    }
+
+    #[Test]
     public function a_running_dunning_sequence_is_visible_on_the_row(): void
     {
         // Mollie setzt bei einer gescheiterten Abbuchung `suspended`, und das

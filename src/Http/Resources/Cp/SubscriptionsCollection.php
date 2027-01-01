@@ -2,6 +2,7 @@
 
 namespace Goldnead\StatamicPayments\Http\Resources\Cp;
 
+use Goldnead\StatamicPayments\Models\Payment;
 use Goldnead\StatamicPayments\Support\BuyerSubject;
 use Illuminate\Http\Resources\Json\ResourceCollection;
 use Statamic\CP\Column;
@@ -71,7 +72,37 @@ class SubscriptionsCollection extends ResourceCollection
         // Die Namen der Teams dieser Seite, eine Abfrage je Typ statt je Zeile.
         BuyerSubject::preload($this->collection->map(fn ($row) => $row->resource->meta ?? null));
 
+        $this->addSwitchDifferences();
+
         return $this->collection;
+    }
+
+    /**
+     * The difference charges of a switch belong in the list of payments, but
+     * must not carry `subscription_id`: dunning and `paidThroughAt()` read that
+     * column as "a cycle". `meta.switches` names them, one query for the page.
+     */
+    private function addSwitchDifferences(): void
+    {
+        $ids = fn ($row) => array_values(array_filter(array_column(
+            (array) ($row->resource->meta['switches'] ?? []), 'proration_payment_id'
+        )));
+
+        $all = $this->collection->flatMap($ids);
+
+        if ($all->isEmpty()) {
+            return;
+        }
+
+        $found = Payment::query()->whereKey($all->all())->get()->keyBy('id');
+
+        foreach ($this->collection as $row) {
+            $row->resource->setRelation('payments', $row->resource->payments
+                ->concat($found->only($ids($row))->values())
+                ->unique('id')
+                ->sortByDesc(fn (Payment $p) => [$p->created_at?->getTimestamp(), $p->id])
+                ->values());
+        }
     }
 
     public function with($request)

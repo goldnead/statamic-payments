@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- The difference charged for switching a subscription is listed with the subscription's payments in the control panel. It stays out of the cycle count on purpose.
 - A debit that settles after the subscription was cancelled now keeps its period: counted, and the access runs one interval from the day the money arrived. The subscription stays cancelled.
 - A refund retried after an unanswered request carries the same idempotency key, and Mollie now receives one. At Stripe a repeated key can replay a stored error for up to 24 hours (unverified for this endpoint); nothing is refunded twice, the retry waits.
 - A refund started in the Mollie dashboard is noted while it is under way. A refund that arrives together with a chargeback is booked. A second partial chargeback raises the recorded amount.

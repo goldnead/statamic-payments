@@ -253,7 +253,8 @@ class EntitlementsBridge
         // time the renewal came first and the pause then closed it. `paused_at`
         // stands until it resumes, a cancellation in between included.
         if ($subscription->paused_at?->greaterThanOrEqualTo($since)
-            && config('statamic-payments.pause.access', 'period_end') === 'immediate') {
+            && config('statamic-payments.pause.access', 'period_end') === 'immediate'
+            && ! $this->isPaidForGood($subscription)) {
             Log::info('statamic-payments: an open renewal is settled without renewing; the agreement was paused since and its access ended with the pause.', [
                 'subscription_id' => $subscription->getKey(),
                 'payment_id' => $payment->getKey(),
@@ -549,7 +550,8 @@ class EntitlementsBridge
 
         $subject = $this->subjectOfSubscription($subscription);
 
-        if ($subject === null) {
+        // The last instalment can settle while a pause is still being set up.
+        if ($subject === null || $this->isPaidForGood($subscription)) {
             return;
         }
 
@@ -620,7 +622,15 @@ class EntitlementsBridge
             return false;
         }
 
-        if ($bis === null) {
+        // With the last instalment the end date a running plan was given goes
+        // away again; `$bis` then means "no end".
+        $forGood = $this->isPaidForGood($subscription);
+
+        if ($forGood) {
+            $bis = null;
+        }
+
+        if ($bis === null && ! $forGood) {
             // Kein Datum vom Anbieter: lieber nichts verlaengern als raten. Ein
             // geratenes Ende ist ein Zugang, der zu frueh oder zu spaet endet,
             // und beides merkt erst der Kunde.
@@ -647,7 +657,7 @@ class EntitlementsBridge
                     // Oder er reicht, ohne dass ein Datum zu haben waere, laengst
                     // so weit, wie diese Rate reichen kann.
                     if ($grant !== null && ($grant->expires_at === null
-                        || ($bis === null && $grant->expires_at->greaterThanOrEqualTo($this->latestEnd($subscription, $paid))))) {
+                        || (! $forGood && $bis === null && $grant->expires_at->greaterThanOrEqualTo($this->latestEnd($subscription, $paid))))) {
                         continue;
                     }
 
@@ -658,9 +668,16 @@ class EntitlementsBridge
                     }
                 }
 
-                if ($bis === null) {
+                if ($bis === null && ! $forGood) {
                     $alle = false;
 
+                    continue;
+                }
+
+                // Never for good where one of this plan's accesses was withdrawn
+                // by hand: that would bring it back without an end.
+                if ($forGood && $this->ownedBy($facade::forSubject($subject), $refs)
+                    ->where('product_slug', $slug)->whereNotNull('revoked_at')->exists()) {
                     continue;
                 }
 
@@ -717,7 +734,9 @@ class EntitlementsBridge
 
         $subject = $this->subjectOfSubscription($subscription);
 
-        if ($subject === null) {
+        // A paid-off plan can still be cancelled (paused when its last
+        // instalment settled). There is nothing left to take back.
+        if ($subject === null || $this->isPaidForGood($subscription)) {
             return;
         }
 
@@ -768,6 +787,29 @@ class EntitlementsBridge
                 ]);
             }
         }
+    }
+
+    /**
+     * Whether this is a payment plan with every instalment paid and kept, for a
+     * product that gives access without an end. A window the product set itself
+     * (`meta.access.days` on the first payment) stays as it is.
+     */
+    private function isPaidForGood(Subscription $subscription): bool
+    {
+        if ($subscription->times === null || $subscription->times_charged < $subscription->times) {
+            return false;
+        }
+
+        $payments = Payment::query()->where('subscription_id', $subscription->getKey())->orderBy('id')->get();
+        $first = $payments->first();
+
+        $wentBack = $payments->contains(fn (Payment $p) => $p->charged_back_at !== null
+            || ($p->amount_cent > 0 && $p->refunded_cent >= $p->amount_cent));
+
+        // Without the first payment (a taken-over agreement) nobody knows what
+        // window it was sold with, so nothing changes.
+        return $first !== null && data_get($first->meta, 'cycle_of') === null
+            && ! $wentBack && self::accessWindow($first)[1] === null;
     }
 
     /** Whether the installed sibling knows how to renew. */
@@ -1194,7 +1236,7 @@ class EntitlementsBridge
      *
      * @param  list<string>  $refs
      */
-    protected function renewOwn(mixed $subject, string $slug, array $refs, Carbon $bis): ?object
+    protected function renewOwn(mixed $subject, string $slug, array $refs, ?Carbon $bis): ?object
     {
         $grant = $this->ownGrant($subject, $slug, $refs);
 
@@ -1204,7 +1246,8 @@ class EntitlementsBridge
 
         $bisher = $grant->expires_at ?? null;
 
-        if ($bisher !== null && $bis->lessThanOrEqualTo($bisher)) {
+        // Never shorter. `null` is "no end", longer than any date.
+        if ($bis === null ? $bisher === null : ($bisher !== null && $bis->lessThanOrEqualTo($bisher))) {
             return $grant;
         }
 

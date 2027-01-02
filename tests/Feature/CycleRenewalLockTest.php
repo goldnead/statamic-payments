@@ -84,6 +84,9 @@ class CycleRenewalLockTest extends TestCase
         });
 
         $first = app(Subscriptions::class)->start('raten', ['email' => 'k@example.com', 'name' => 'Kim'])->payment;
+        // A product with its own window: its end date survives the last
+        // instalment. The open-ended case is PaidOffPlanAccessTest.
+        $first->forceFill(['meta' => ($first->meta ?? []) + ['access' => ['days' => 31]]])->save();
         $this->gateway->markPaid($first->provider_id);
         $this->webhook($first->provider_id);
         // The window a cycle has to push.

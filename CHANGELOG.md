@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- A payment plan that was paid off still ended on the date of its last instalment. Access that the product gives without an end is open-ended again once every instalment is paid; a window the product sets itself stays. Rows dated before this release are not changed.
 - A debit that settles after the subscription was cancelled now keeps its period: counted, and the access runs one interval from the day the money arrived. The subscription stays cancelled.
 - A refund retried after an unanswered request carries the same idempotency key, and Mollie now receives one. At Stripe a repeated key can replay a stored error for up to 24 hours (unverified for this endpoint); nothing is refunded twice, the retry waits.
 - A refund started in the Mollie dashboard is noted while it is under way. A refund that arrives together with a chargeback is booked. A second partial chargeback raises the recorded amount.

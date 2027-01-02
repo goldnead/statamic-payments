@@ -674,16 +674,20 @@ class EntitlementsBridge
                     continue;
                 }
 
+                // Never for good where one of this plan's accesses was withdrawn
+                // by hand: that would bring it back without an end.
+                if ($forGood && $this->ownedBy($facade::forSubject($subject), $refs)
+                    ->where('product_slug', $slug)->whereNotNull('revoked_at')->exists()) {
+                    continue;
+                }
+
                 $verlaengert = $this->renewOwn($subject, $slug, $refs, $bis);
 
                 // Nichts zu verlaengern heisst: es gab noch keinen Zugang. Das ist
                 // der erste Zyklus eines Abos, das vor dieser Bruecke begann, oder
                 // eine Installation, die sie gerade erst eingeschaltet hat. Dann
                 // ist Vergeben richtig.
-                // Except for good where one of this plan's accesses was withdrawn
-                // by hand: that would bring it back without an end.
-                if ($verlaengert === null && ! ($forGood && $this->ownedBy($facade::forSubject($subject), $refs)
-                    ->where('product_slug', $slug)->whereNotNull('revoked_at')->exists())) {
+                if ($verlaengert === null) {
                     $facade::grant(
                         $subject,
                         $slug,

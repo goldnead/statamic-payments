@@ -207,6 +207,17 @@ class PaidOffPlanAccessTest extends TestCase
     }
 
     #[Test]
+    public function an_access_withdrawn_earlier_is_not_made_permanent_either(): void
+    {
+        $this->buy();
+        Entitlements::revoke(Entitlement::sole(), 'von Hand');
+        $this->charge();
+        $this->charge();
+
+        $this->assertSame(0, Entitlement::query()->whereNull('revoked_at')->whereNull('expires_at')->count());
+    }
+
+    #[Test]
     public function a_plan_with_an_instalment_that_went_back_is_not_paid_off(): void
     {
         $this->buy();

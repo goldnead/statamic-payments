@@ -6,6 +6,7 @@ use Goldnead\Entitlements\Facades\Entitlements;
 use Goldnead\Entitlements\Models\Entitlement;
 use Goldnead\Entitlements\Support\SubjectReference;
 use Goldnead\IdentityContracts\ServiceProvider;
+use Goldnead\StatamicPayments\Integrations\EntitlementsBridge;
 use Goldnead\StatamicPayments\Models\Payment;
 use Goldnead\StatamicPayments\Models\Subscription;
 use Goldnead\StatamicPayments\Support\Subscriptions;
@@ -177,6 +178,32 @@ class PaidOffPlanAccessTest extends TestCase
         app(Subscriptions::class)->cancel(Subscription::sole());
 
         $this->assertNull($this->until());
+    }
+
+    /** The last instalment can settle while a pause is still being set up. */
+    #[Test]
+    public function a_pause_that_finishes_after_the_last_instalment_does_not_date_the_access(): void
+    {
+        $this->buy();
+        $this->charge();
+        $this->charge();
+
+        foreach (['period_end', 'immediate', 'keep'] as $mode) {
+            app(EntitlementsBridge::class)->pauseFor(Subscription::sole(), $mode, Carbon::now()->addMonth(), Carbon::now()->addMonths(2));
+
+            $this->assertNull($this->until(), $mode);
+        }
+    }
+
+    #[Test]
+    public function an_access_withdrawn_by_hand_does_not_come_back_with_the_last_instalment(): void
+    {
+        $this->buy();
+        $this->charge();
+        Entitlements::revoke(Entitlement::sole(), 'von Hand');
+        $this->charge();
+
+        $this->assertSame(0, Entitlement::query()->whereNull('revoked_at')->whereNull('expires_at')->count());
     }
 
     #[Test]

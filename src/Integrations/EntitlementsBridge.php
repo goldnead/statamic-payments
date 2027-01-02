@@ -550,7 +550,8 @@ class EntitlementsBridge
 
         $subject = $this->subjectOfSubscription($subscription);
 
-        if ($subject === null) {
+        // The last instalment can settle while a pause is still being set up.
+        if ($subject === null || $this->isPaidForGood($subscription)) {
             return;
         }
 
@@ -679,7 +680,10 @@ class EntitlementsBridge
                 // der erste Zyklus eines Abos, das vor dieser Bruecke begann, oder
                 // eine Installation, die sie gerade erst eingeschaltet hat. Dann
                 // ist Vergeben richtig.
-                if ($verlaengert === null) {
+                // Except for good where one of this plan's accesses was withdrawn
+                // by hand: that would bring it back without an end.
+                if ($verlaengert === null && ! ($forGood && $this->ownedBy($facade::forSubject($subject), $refs)
+                    ->where('product_slug', $slug)->whereNotNull('revoked_at')->exists())) {
                     $facade::grant(
                         $subject,
                         $slug,
